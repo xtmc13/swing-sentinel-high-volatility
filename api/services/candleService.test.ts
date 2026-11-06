@@ -655,3 +655,78 @@ describe("CandleService review failure atomicity", () => {
     expect(third).toHaveBeenCalledTimes(1);
   });
 });
+
+describe("CandleService re-review lifecycle regressions", () => {
+  it("keeps the committed event-time watermark when nested replay rejects a newly appended regression", async () => {
+    const { service, repository } = setup();
+    const gate = deferred();
+    const starting = service.start(["BTCUSDT"], 7);
+    await service.ingest(trade());
+    repository.saveGate = gate.promise;
+    await vi.waitFor(() => expect(repository.saveWaiting).toBe(true));
+    await service.ingest(trade({
+      aggregateTradeId: 1001,
+      tradeTime: trade().tradeTime + 1000,
+      eventTime: trade().eventTime - 1,
+      quantity: 4,
+    }));
+    gate.resolve();
+
+    await expect(starting).rejects.toThrow(/event time regressed/i);
+    expect(service.getHealth("BTCUSDT")).toMatchObject({ state: "RECOVERING", bufferedTrades: 1 });
+
+    await expect(service.handleReconnect("BTCUSDT")).rejects.toThrow(/event time regressed/i);
+    expect(service.getHealth("BTCUSDT")).toMatchObject({
+      state: "RECOVERING",
+      bufferedTrades: 1,
+      lastTradeTime: trade().tradeTime,
+    });
+    await expect(service.getCandles("BTCUSDT", "1m", 3)).rejects.toMatchObject({ state: "RECOVERING" });
+  });
+
+  it("lets a listener stop without deadlock and restarts without stale close publication", async () => {
+    const { service, client } = setup();
+    let completed = false;
+    try {
+      await service.start(["BTCUSDT"], 7);
+      const closed = vi.fn();
+      service.onClosed(async () => {
+        closed();
+        await service.stop();
+      });
+      await service.ingest(trade());
+      now += 60_000;
+
+      const closing = service.ingest(trade({
+        aggregateTradeId: 1001,
+        tradeTime: trade().tradeTime + 60_000,
+        eventTime: trade().eventTime + 60_000,
+      }));
+      const outcome = await Promise.race([
+        closing.then(
+          () => "resolved" as const,
+          error => error instanceof Error ? error : new Error(String(error)),
+        ),
+        new Promise<"timeout">(resolve => setTimeout(() => resolve("timeout"), 100)),
+      ]);
+
+      expect(outcome).toBeInstanceOf(CandleNotReadyError);
+      expect(outcome).toMatchObject({ state: "STOPPED" });
+      expect(closed).toHaveBeenCalledTimes(1);
+
+      const original = client.handler;
+      client.handler = async (...args) => (await original(...args)).map(bar =>
+        args[1] === "1m" && bar.time === (T0 + 12 * 3_600_000) / 1000 ? { ...bar, volume: 2 } : bar
+      );
+      await service.start(["BTCUSDT"], 7);
+      expect(service.getHealth("BTCUSDT").state).toBe("LIVE_STREAMING");
+      expect(closed).toHaveBeenCalledTimes(1);
+      completed = true;
+    } finally {
+      if (!completed) {
+        const index = running.indexOf(service);
+        if (index >= 0) running.splice(index, 1);
+      }
+    }
+  });
+});

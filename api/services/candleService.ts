@@ -97,6 +97,8 @@ interface SymbolRuntime {
   transition: number;
   queue: Promise<void>;
   pending: Set<Promise<void>>;
+  executing: Promise<void> | null;
+  listenerActive: boolean;
 }
 
 function emptyClosed(): Record<CandleInterval, Map<number, CandleUpdate>> {
@@ -178,6 +180,8 @@ export class CandleService {
         transition: 0,
         queue: Promise.resolve(),
         pending: new Set(),
+        executing: null,
+        listenerActive: false,
       });
     }
     await stopping;
@@ -209,7 +213,9 @@ export class CandleService {
     }
 
     const errors: unknown[] = [];
-    const pending = stopping.flatMap(runtime => [...runtime.pending]);
+    const pending = stopping.flatMap(runtime => [...runtime.pending].filter(operation =>
+      !runtime.listenerActive || runtime.executing !== operation
+    ));
     const drained = await Promise.allSettled(pending);
     for (const result of drained) {
       if (result.status === "rejected" && !(result.reason instanceof CandleNotReadyError)) {
@@ -405,7 +411,14 @@ export class CandleService {
   }
 
   private enqueue(runtime: SymbolRuntime, task: () => Promise<void>): Promise<void> {
-    const current = runtime.queue.catch(() => undefined).then(task);
+    const current: Promise<void> = runtime.queue.catch(() => undefined).then(async () => {
+      runtime.executing = current;
+      try {
+        await task();
+      } finally {
+        if (runtime.executing === current) runtime.executing = null;
+      }
+    });
     runtime.pending.add(current);
     current.then(
       () => runtime.pending.delete(current),
@@ -542,9 +555,15 @@ export class CandleService {
       this.assertActive(runtime);
       if (!this.transitionCurrent(runtime, transition)) return;
       const listeners = [...this.listeners];
-      const results = await Promise.allSettled(listeners.map(listener =>
-        Promise.resolve().then(() => listener(copyUpdate(update)))
-      ));
+      runtime.listenerActive = true;
+      let results: PromiseSettledResult<void>[];
+      try {
+        results = await Promise.allSettled(listeners.map(listener =>
+          Promise.resolve().then(() => listener(copyUpdate(update)))
+        ));
+      } finally {
+        runtime.listenerActive = false;
+      }
       this.assertActive(runtime);
       if (!this.transitionCurrent(runtime, transition)) return;
       const failures = results.filter((result): result is PromiseRejectedResult => result.status === "rejected");
@@ -562,6 +581,7 @@ export class CandleService {
   private async restore(runtime: SymbolRuntime, recoveryFrom: number | null, initial: boolean, transition: number): Promise<void> {
     let replayStarted = false;
     let replayLastTrade: AggregateTradeInput | null = null;
+    let prefixCommitted = false;
     try {
       if (!this.transitionCurrent(runtime, transition)) return;
       this.assertActive(runtime);
@@ -696,6 +716,7 @@ export class CandleService {
       if (!this.transitionCurrent(runtime, transition)) return;
       this.assertActive(runtime);
       runtime.buffered.splice(0, buffered.length);
+      prefixCommitted = true;
       if (runtime.lastClosedTime !== null) runtime.aggregator.prune(runtime.lastClosedTime);
       if (runtime.buffered.length > 0) {
         runtime.state = "RECOVERING";
@@ -712,7 +733,7 @@ export class CandleService {
       runtime.state = "LIVE_STREAMING";
       runtime.errorReason = null;
     } catch (error) {
-      if (replayStarted) runtime.lastTrade = replayLastTrade;
+      if (replayStarted && !prefixCommitted) runtime.lastTrade = replayLastTrade;
       if (this.transitionCurrent(runtime, transition)) await this.fail(runtime, error);
       throw error;
     }

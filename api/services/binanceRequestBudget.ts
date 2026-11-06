@@ -50,14 +50,24 @@ export class InMemoryBinanceCooldownStore implements BinanceCooldownStore {
 }
 
 export class DrizzleBinanceCooldownStore implements BinanceCooldownStore {
+  private readonly database?: ReturnType<typeof getDb>;
+
+  constructor(database?: ReturnType<typeof getDb>) {
+    this.database = database;
+  }
+
+  private connection() {
+    return this.database ?? getDb();
+  }
+
   async read(source: DataSource): Promise<BinanceCooldown | null> {
-    const row = (await getDb().select().from(exchangeRateCooldowns)
+    const row = (await this.connection().select().from(exchangeRateCooldowns)
       .where(eq(exchangeRateCooldowns.source, source)).limit(1))[0];
     return row ? { blockedUntil: row.blockedUntil, reason: row.reason } : null;
   }
 
   async write(source: DataSource, cooldown: BinanceCooldown): Promise<void> {
-    await getDb().insert(exchangeRateCooldowns).values({ source, ...cooldown }).onDuplicateKeyUpdate({
+    await this.connection().insert(exchangeRateCooldowns).values({ source, ...cooldown }).onDuplicateKeyUpdate({
       set: {
         blockedUntil: sql`GREATEST(VALUES(blocked_until), blocked_until)`,
         reason: sql`IF(VALUES(blocked_until) >= blocked_until, VALUES(reason), reason)`,

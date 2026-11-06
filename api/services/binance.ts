@@ -228,6 +228,9 @@ export class BinanceFuturesClient {
       this.connected = false;
       throw new BinanceNetworkError(error);
     }
+    if (response.status === 418 || response.status === 429) {
+      await this.budget.recordResponse(source, response.status, response.headers, undefined, this.now());
+    }
     if (!response.ok) {
       this.connected = false;
       let body: string;

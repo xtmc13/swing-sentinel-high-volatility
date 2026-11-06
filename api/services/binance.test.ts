@@ -168,6 +168,31 @@ describe("单源 REST 行情", () => {
     await expect(client.getOrderBook("BTCUSDT")).resolves.toMatchObject({ lastUpdateId: 1 });
     expect(fetchFake).toHaveBeenCalledTimes(2);
   });
+
+  it("429 响应体读取失败仍先闩锁冷却，截止前不再发请求", async () => {
+    let now = NOW;
+    const budget = new BinanceRequestBudget({ store: new InMemoryBinanceCooldownStore(), now: () => now });
+    const failedBody = {
+      ok: false,
+      status: 429,
+      headers: new Headers({ "Retry-After": "120" }),
+      text: async () => { throw new TypeError("injected body read failure"); },
+    } as unknown as Response;
+    const fetchFake = vi.fn()
+      .mockResolvedValueOnce(failedBody)
+      .mockResolvedValue(response({ lastUpdateId: 1, bids: [], asks: [] }));
+    const client = new BinanceFuturesClient({ fetch: fetchFake, now: () => now, budget });
+
+    await expect(client.getOrderBook("BTCUSDT")).rejects.toThrow("injected body read failure");
+    await expect(client.getOrderBook("BTCUSDT")).rejects.toBeInstanceOf(BinanceCooldownError);
+    now += 119_999;
+    await expect(client.getOrderBook("BTCUSDT")).rejects.toBeInstanceOf(BinanceCooldownError);
+    expect(fetchFake).toHaveBeenCalledTimes(1);
+
+    now += 1;
+    await expect(client.getOrderBook("BTCUSDT")).resolves.toMatchObject({ lastUpdateId: 1 });
+    expect(fetchFake).toHaveBeenCalledTimes(2);
+  });
 });
 
 describe("七天已收盘基线", () => {

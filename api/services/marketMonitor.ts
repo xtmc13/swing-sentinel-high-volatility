@@ -6,6 +6,7 @@ import {
   createMarketSnapshot,
   type MarketSnapshot,
 } from "./binance";
+import { BinanceCooldownError } from "./binanceRequestBudget";
 
 type StreamCategory = "PUBLIC" | "MARKET";
 type StreamData = Record<string, unknown>;
@@ -493,10 +494,11 @@ export class MarketMonitor {
       } catch (error) {
         if (!isCurrent()) return;
         const status = error instanceof BinanceRequestError ? error.status : null;
+        const cooldown = error instanceof BinanceCooldownError;
         const errorName = error instanceof Error ? error.name : "";
         const networkFailure = error instanceof BinanceNetworkError || errorName === "AbortError" || errorName === "TimeoutError";
-        if (status === 418 || status === 429) this.rateLimits += 1;
-        if (networkFailure || status === 418 || status === 429 || (status !== null && status >= 500)) {
+        if (status === 418 || status === 429 || cooldown) this.rateLimits += 1;
+        if (networkFailure || cooldown || status === 418 || status === 429 || (status !== null && status >= 500)) {
           this.sourceHealthy = false;
           for (const pooled of this.states.values()) {
             pooled.transportReason = "共享行情源故障";

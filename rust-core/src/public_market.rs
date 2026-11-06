@@ -1,5 +1,6 @@
 use std::{
     net::IpAddr,
+    sync::Mutex,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -21,7 +22,8 @@ const WS_BASE: &str = "wss://fstream.binance.com/stream?streams=";
 const MAX_PUBLIC_MESSAGE_BYTES: usize = 256 * 1024;
 const MAX_SNAPSHOT_RESPONSE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_COOLDOWN_RESPONSE_BYTES: u64 = 16 * 1024;
-const DEFAULT_COOLDOWN_ENDPOINT: &str = "http://127.0.0.1:3000/internal/binance/cooldown";
+const DEFAULT_RATE_LIMIT_COOLDOWN_MS: i64 = 60_000;
+const DEFAULT_COOLDOWN_ENDPOINT: &str = "http://127.0.0.1:3100/internal/binance/cooldown";
 
 #[derive(Debug)]
 pub struct PublicError(pub String);
@@ -40,6 +42,7 @@ pub struct BinancePublicClient {
     timeout: Duration,
     rest_base: url::Url,
     cooldown_endpoint: url::Url,
+    local_cooldown: Mutex<Option<RawCooldown>>,
 }
 
 impl BinancePublicClient {
@@ -107,6 +110,7 @@ impl BinancePublicClient {
             timeout,
             rest_base,
             cooldown_endpoint,
+            local_cooldown: Mutex::new(None),
         })
     }
 
@@ -117,7 +121,56 @@ impl BinancePublicClient {
         )
     }
 
+    fn latch_cooldown(&self, cooldown: RawCooldown) -> Result<(), PublicError> {
+        let mut local = self
+            .local_cooldown
+            .lock()
+            .map_err(|_| PublicError("local cooldown lock is poisoned".into()))?;
+        if local
+            .as_ref()
+            .is_none_or(|current| cooldown.blocked_until >= current.blocked_until)
+        {
+            *local = Some(cooldown);
+        }
+        Ok(())
+    }
+
+    fn latch_rate_limit(
+        &self,
+        status: u16,
+        headers: &reqwest::header::HeaderMap,
+    ) -> Result<(), PublicError> {
+        let delay = headers
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<i64>().ok())
+            .filter(|seconds| *seconds >= 0)
+            .and_then(|seconds| seconds.checked_mul(1000))
+            .unwrap_or(DEFAULT_RATE_LIMIT_COOLDOWN_MS);
+        self.latch_cooldown(RawCooldown {
+            blocked_until: now_ms()?.saturating_add(delay),
+            reason: format!("HTTP {status}"),
+        })
+    }
+
+    fn ensure_local_cooldown_finished(&self) -> Result<(), PublicError> {
+        let local = self
+            .local_cooldown
+            .lock()
+            .map_err(|_| PublicError("local cooldown lock is poisoned".into()))?;
+        if let Some(cooldown) = local.as_ref() {
+            if cooldown.blocked_until > now_ms()? {
+                return Err(PublicError(format!(
+                    "Binance MAINNET cooldown active until {}: {}",
+                    cooldown.blocked_until, cooldown.reason
+                )));
+            }
+        }
+        Ok(())
+    }
+
     async fn ensure_cooldown_finished(&self) -> Result<(), PublicError> {
+        self.ensure_local_cooldown_finished()?;
         let mut endpoint = self.cooldown_endpoint.clone();
         endpoint.query_pairs_mut().append_pair("source", "MAINNET");
         let response = self
@@ -134,20 +187,11 @@ impl BinancePublicClient {
         let Some(cooldown) = cooldown else {
             return Ok(());
         };
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_| PublicError("system clock is before UNIX epoch".into()))?
-            .as_millis();
         if cooldown.blocked_until < 0 || cooldown.reason.is_empty() || cooldown.reason.len() > 128 {
             return Err(PublicError("invalid cooldown response".into()));
         }
-        if (cooldown.blocked_until as u128) > now {
-            return Err(PublicError(format!(
-                "Binance MAINNET cooldown active until {}: {}",
-                cooldown.blocked_until, cooldown.reason
-            )));
-        }
-        Ok(())
+        self.latch_cooldown(cooldown)?;
+        self.ensure_local_cooldown_finished()
     }
 
     async fn report_rate_limit(
@@ -199,7 +243,16 @@ impl BinancePublicClient {
         {
             let status = response.status().as_u16();
             let headers = response.headers().clone();
+            self.latch_rate_limit(status, &headers)?;
             let body = bounded_text(response, MAX_COOLDOWN_RESPONSE_BYTES).await?;
+            if status == 418 {
+                if let Some(blocked_until) = parse_banned_until(&body) {
+                    self.latch_cooldown(RawCooldown {
+                        blocked_until,
+                        reason: "HTTP 418".into(),
+                    })?;
+                }
+            }
             self.report_rate_limit(status, &headers, &body).await?;
             return Err(PublicError(format!(
                 "Binance REST status {status}; shared cooldown recorded"
@@ -252,6 +305,40 @@ impl BinancePublicClient {
     }
 }
 
+fn now_ms() -> Result<i64, PublicError> {
+    let milliseconds = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| PublicError("system clock is before UNIX epoch".into()))?
+        .as_millis();
+    i64::try_from(milliseconds)
+        .map_err(|_| PublicError("system clock exceeds i64 milliseconds".into()))
+}
+
+fn parse_banned_until(body: &str) -> Option<i64> {
+    let normalized = body.to_ascii_lowercase();
+    for marker in ["banned until", "banned-until"] {
+        let Some(start) = normalized.find(marker) else {
+            continue;
+        };
+        let suffix = &normalized[start + marker.len()..];
+        let digits: String = suffix
+            .chars()
+            .skip_while(|character| !character.is_ascii_digit())
+            .take_while(char::is_ascii_digit)
+            .collect();
+        if !(10..=16).contains(&digits.len()) {
+            continue;
+        }
+        let value = digits.parse::<i64>().ok()?;
+        return if value < 1_000_000_000_000 {
+            value.checked_mul(1000)
+        } else {
+            Some(value)
+        };
+    }
+    None
+}
+
 async fn bounded_text(
     mut response: reqwest::Response,
     max_bytes: u64,
@@ -300,7 +387,7 @@ async fn bounded_json<T: DeserializeOwned>(
     serde_json::from_slice(&body).map_err(|error| PublicError(error.to_string()))
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawCooldown {
     blocked_until: i64,

@@ -1,51 +1,76 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 vi.mock("./services/engine", () => ({ startAutomation: vi.fn(), engine: {} }));
 
 import app from "./boot";
 import { binanceRequestBudget } from "./services/binanceRequestBudget";
+import {
+  BINANCE_COOLDOWN_HOST,
+  BINANCE_COOLDOWN_PORT,
+  startBinanceCooldownServer,
+} from "./services/binanceCooldownHttp";
 
-const loopback = { incoming: { socket: { remoteAddress: "127.0.0.1" } } };
+let server: ReturnType<typeof startBinanceCooldownServer>;
+const endpoint = `http://${BINANCE_COOLDOWN_HOST}:${BINANCE_COOLDOWN_PORT}/internal/binance/cooldown`;
 
-describe("internal Binance cooldown endpoint", () => {
-  it("serves the active source cooldown only to loopback callers", async () => {
+beforeAll(async () => {
+  server = startBinanceCooldownServer();
+  if (!server.listening) {
+    await new Promise<void>((resolve, reject) => {
+      server.once("listening", resolve);
+      server.once("error", reject);
+    });
+  }
+});
+
+afterAll(async () => {
+  if (server.listening) await new Promise<void>((resolve, reject) => {
+    server.close((error) => error ? reject(error) : resolve());
+  });
+});
+
+describe("dedicated internal Binance cooldown listener", () => {
+  it("binds only 127.0.0.1:3100 and leaves public cooldown routes at 404", async () => {
+    expect(server.address()).toMatchObject({
+      address: "127.0.0.1",
+      port: 3100,
+      family: "IPv4",
+    });
+    expect(BINANCE_COOLDOWN_HOST).toBe("127.0.0.1");
+    expect(BINANCE_COOLDOWN_PORT).toBe(3100);
+
+    expect((await app.request("/internal/binance/cooldown?source=MAINNET")).status).toBe(404);
+    expect((await app.request("/internal/binance/cooldown", { method: "POST" })).status).toBe(404);
+  });
+
+  it("serves cooldown state and bounded reports through the real internal listener", async () => {
     await binanceRequestBudget.recordResponse(
       "MAINNET",
       429,
       new Headers({ "Retry-After": "120" }),
       { code: -1003 },
     );
-
-    const mainnet = await app.request("/internal/binance/cooldown?source=MAINNET", {}, loopback);
-    const testnet = await app.request("/internal/binance/cooldown?source=TESTNET", {}, loopback);
-    const remote = await app.request(
-      "/internal/binance/cooldown?source=MAINNET",
-      {},
-      { incoming: { socket: { remoteAddress: "10.0.0.1" } } },
-    );
+    const mainnet = await fetch(`${endpoint}?source=MAINNET`);
+    const testnet = await fetch(`${endpoint}?source=TESTNET`);
 
     expect(mainnet.status).toBe(200);
     expect(mainnet.headers.get("Cache-Control")).toBe("no-store");
     expect(await mainnet.json()).toMatchObject({ reason: "HTTP 429" });
     expect(await testnet.json()).toBeNull();
-    expect(remote.status).toBe(403);
-  });
 
-  it("accepts bounded Rust 418 reports on loopback and shares the ban", async () => {
     const bannedUntil = Date.now() + 180_000;
-    const report = {
-      source: "TESTNET",
-      status: 418,
-      headers: { "Retry-After": "120" },
-      body: { code: -1003, msg: `IP banned until ${bannedUntil}.` },
-    };
-    const response = await app.request("/internal/binance/cooldown", {
+    const response = await fetch(endpoint, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify(report),
-    }, loopback);
-
+      body: JSON.stringify({
+        source: "TESTNET",
+        status: 418,
+        headers: { "Retry-After": "120" },
+        body: { code: -1003, msg: `IP banned until ${bannedUntil}.` },
+      }),
+    });
     expect(response.status).toBe(200);
+    expect(response.headers.get("Cache-Control")).toBe("no-store");
     expect(await binanceRequestBudget.getCooldown("TESTNET")).toEqual({
       blockedUntil: bannedUntil,
       reason: "HTTP 418",

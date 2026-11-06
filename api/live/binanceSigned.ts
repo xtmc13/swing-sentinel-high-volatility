@@ -443,6 +443,9 @@ export class BinanceSignedClient {
       } catch {
         throw new BinanceSignedError("Binance network request failed");
       }
+      if (response.status === 418 || response.status === 429) {
+        await this.budget.recordResponse("MAINNET", response.status, response.headers, undefined, this.now());
+      }
       try {
         const text = await response.text();
         const normalized = preserveIncomeTransactionIds

@@ -12,6 +12,7 @@ import { installProductionShutdown } from "./lib/processShutdown";
 import { credentialBodyLimit } from "./lib/httpLimits";
 import { stopProductionLiveServices } from "./live/productionSingleton";
 import { engine, startAutomation } from "./services/engine";
+import { binanceRequestBudget } from "./services/binanceRequestBudget";
 import {
   isLoopbackRemoteAddress,
   type MomentumCandidate,
@@ -94,6 +95,51 @@ app.post(
     return c.json({ ok: true });
   },
 );
+
+app.post(
+  "/internal/binance/cooldown",
+  bodyLimit({ maxSize: 16 * 1024, onError: (c) => c.body(null, 413) }),
+  async (c) => {
+    if (!isLoopbackRemoteAddress(c.env?.incoming?.socket?.remoteAddress)) {
+      return c.json({ error: "Loopback only" }, 403);
+    }
+    let input: { source?: unknown; status?: unknown; headers?: unknown; body?: unknown };
+    try {
+      input = await c.req.json();
+    } catch {
+      return c.json({ error: "Invalid cooldown report" }, 400);
+    }
+    const { source, status } = input;
+    if ((source !== "MAINNET" && source !== "TESTNET") || (status !== 418 && status !== 429)
+      || typeof input.headers !== "object" || input.headers === null || Array.isArray(input.headers)) {
+      return c.json({ error: "Invalid cooldown report" }, 400);
+    }
+    const headers = new Headers();
+    try {
+      for (const [name, value] of Object.entries(input.headers)) {
+        if (typeof value !== "string") throw new Error("Invalid header");
+        headers.set(name, value);
+      }
+    } catch {
+      return c.json({ error: "Invalid cooldown report" }, 400);
+    }
+    await binanceRequestBudget.recordResponse(source, status, headers, input.body);
+    c.header("Cache-Control", "no-store");
+    return c.json({ ok: true });
+  },
+);
+
+app.get("/internal/binance/cooldown", async (c) => {
+  if (!isLoopbackRemoteAddress(c.env?.incoming?.socket?.remoteAddress)) {
+    return c.json({ error: "Loopback only" }, 403);
+  }
+  const source = c.req.query("source");
+  if (source !== "MAINNET" && source !== "TESTNET") {
+    return c.json({ error: "Invalid Binance data source" }, 400);
+  }
+  c.header("Cache-Control", "no-store");
+  return c.json(await binanceRequestBudget.getCooldown(source));
+});
 
 // Scoped to the tRPC route, NOT global: on the dev server (@hono/vite-dev-server)
 // a global bodyLimit breaks bodyless requests. Hono's bodyLimit reads any truthy

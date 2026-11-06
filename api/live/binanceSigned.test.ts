@@ -7,6 +7,11 @@ import {
   privateUserDataStreamUrl,
   type LiveOrderGateway,
 } from "./binanceSigned";
+import {
+  BinanceCooldownError,
+  BinanceRequestBudget,
+  InMemoryBinanceCooldownStore,
+} from "../services/binanceRequestBudget";
 
 const NOW = 1_700_000_000_000;
 const credentials = { apiKey: "test-key", apiSecret: "test-secret" };
@@ -18,12 +23,25 @@ function jsonResponse(body: unknown, init: { status?: number; headers?: Record<s
   });
 }
 
-function clientWith(fetchImpl: typeof fetch, options: { now?: () => number; sleep?: (ms: number) => Promise<void> } = {}) {
+function clientWith(fetchImpl: typeof fetch, options: {
+  now?: () => number;
+  sleep?: (ms: number) => Promise<void>;
+  budget?: BinanceRequestBudget;
+  maxRateLimitRetries?: number;
+} = {}) {
+  let currentTime = NOW;
+  const now = options.now ?? (() => currentTime);
+  const sleep = options.sleep ?? vi.fn().mockResolvedValue(undefined);
   return new BinanceSignedClient({
     ...credentials,
     fetch: fetchImpl,
-    now: options.now ?? (() => NOW),
-    sleep: options.sleep ?? vi.fn().mockResolvedValue(undefined),
+    now,
+    sleep: async (milliseconds) => {
+      if (!options.now) currentTime += milliseconds;
+      await sleep(milliseconds);
+    },
+    budget: options.budget ?? new BinanceRequestBudget({ store: new InMemoryBinanceCooldownStore(), now }),
+    maxRateLimitRetries: options.maxRateLimitRetries,
   });
 }
 
@@ -148,7 +166,7 @@ describe("Binance signed mainnet client", () => {
     expect(account.assets[0]!.availableBalance).toBe("0.100000000000000001");
   });
 
-  it("uses capped exponential backoff when Retry-After is absent", async () => {
+  it("uses a conservative shared cooldown when Retry-After is absent", async () => {
     const sleep = vi.fn().mockResolvedValue(undefined);
     const fetchMock = vi.fn()
       .mockResolvedValueOnce(jsonResponse({ serverTime: NOW }))
@@ -159,7 +177,7 @@ describe("Binance signed mainnet client", () => {
 
     await client.account();
 
-    expect(sleep.mock.calls).toEqual([[250], [500]]);
+    expect(sleep.mock.calls).toEqual([[60_000], [60_000]]);
   });
 
   it.each([Number.NaN, Infinity, -1, 0.5, Number.MAX_SAFE_INTEGER + 1, 11])(
@@ -185,25 +203,40 @@ describe("Binance signed mainnet client", () => {
     expect(sleep).toHaveBeenCalledWith(120_000);
   });
 
+  it("shares 418 banned-until and rejects order writes without replaying them", async () => {
+    const bannedUntil = NOW + 120_000;
+    const budget = new BinanceRequestBudget({
+      store: new InMemoryBinanceCooldownStore(),
+      now: () => NOW,
+    });
+    const fetchMock = vi.fn().mockResolvedValue(jsonResponse(
+      { code: -1003, msg: `IP banned until ${bannedUntil}.` },
+      { status: 418 },
+    ));
+    const client = clientWith(fetchMock, { budget });
+
+    await expect(client.exchangeInfo()).rejects.toMatchObject({ status: 418 });
+    await expect(client.placeOrder({ symbol: "BTCUSDT", side: "BUY", type: "MARKET", quantity: "1" }))
+      .rejects.toBeInstanceOf(BinanceCooldownError);
+    await expect(client.account()).rejects.toBeInstanceOf(BinanceCooldownError);
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(await budget.getCooldown("MAINNET")).toEqual({ blockedUntil: bannedUntil, reason: "HTTP 418" });
+  });
+
   it("stops after the configured rate-limit retries are exhausted", async () => {
     const sleep = vi.fn().mockResolvedValue(undefined);
     const fetchMock = vi.fn()
       .mockResolvedValueOnce(jsonResponse({ serverTime: NOW }))
       .mockImplementation(async () => jsonResponse({ code: -1003 }, { status: 429 }));
-    const client = new BinanceSignedClient({
-      ...credentials,
-      fetch: fetchMock,
-      now: () => NOW,
-      sleep,
-      maxRateLimitRetries: 2,
-    });
+    const client = clientWith(fetchMock, { sleep, maxRateLimitRetries: 2 });
 
     const error = await client.account().catch((caught: unknown) => caught);
 
     expect(error).toBeInstanceOf(BinanceSignedError);
     expect((error as BinanceSignedError).status).toBe(429);
     expect(fetchMock).toHaveBeenCalledTimes(4);
-    expect(sleep.mock.calls).toEqual([[250], [500]]);
+    expect(sleep.mock.calls).toEqual([[60_000], [60_000]]);
   });
 
   it.each([

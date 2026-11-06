@@ -1,14 +1,16 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { DataSource } from "@contracts/trading";
 import { BinanceFuturesClient } from "./binance";
+import { BinanceCooldownError, BinanceRequestBudget, InMemoryBinanceCooldownStore } from "./binanceRequestBudget";
 
 const NOW = 1_800_000_000_000;
 const INTERVAL_MS = 300_000;
 
-function response(body: unknown, status = 200): Response {
+function response(body: unknown, status = 200, headers: Record<string, string> = {}): Response {
   return {
     ok: status >= 200 && status < 300,
     status,
+    headers: new Headers(headers),
     text: async () => typeof body === "string" ? body : JSON.stringify(body),
     json: async () => body,
   } as Response;
@@ -36,7 +38,8 @@ function candleRow(openTime: number, close = 100): unknown[] {
 }
 
 function clientWith(fetchFake: typeof fetch, source: DataSource = "MAINNET", now = NOW) {
-  return new BinanceFuturesClient({ source, fetch: fetchFake, now: () => now });
+  const budget = new BinanceRequestBudget({ store: new InMemoryBinanceCooldownStore(), now: () => now });
+  return new BinanceFuturesClient({ source, fetch: fetchFake, now: () => now, budget });
 }
 
 describe("单源 REST 行情", () => {
@@ -143,6 +146,27 @@ describe("单源 REST 行情", () => {
       expect(snapshot.quality.valid).toBe(false);
       expect(snapshot.quality.reasons).toContain(reason);
     }
+  });
+
+  it("429 后完整等待共享冷却，结束时只允许受控恢复请求", async () => {
+    let now = NOW;
+    const store = new InMemoryBinanceCooldownStore();
+    const budget = new BinanceRequestBudget({ store, now: () => now });
+    const fetchFake = vi.fn()
+      .mockResolvedValueOnce(response({ code: -1003 }, 429, { "Retry-After": "120" }))
+      .mockResolvedValue(response({ lastUpdateId: 1, bids: [], asks: [] }));
+    const client = new BinanceFuturesClient({ fetch: fetchFake, now: () => now, budget });
+
+    await expect(client.getOrderBook("BTCUSDT")).rejects.toMatchObject({ status: 429 });
+    expect(fetchFake).toHaveBeenCalledTimes(1);
+    await expect(client.getOrderBook("BTCUSDT")).rejects.toBeInstanceOf(BinanceCooldownError);
+    expect(fetchFake).toHaveBeenCalledTimes(1);
+
+    now += 119_999;
+    await expect(client.getOrderBook("BTCUSDT")).rejects.toBeInstanceOf(BinanceCooldownError);
+    now += 1;
+    await expect(client.getOrderBook("BTCUSDT")).resolves.toMatchObject({ lastUpdateId: 1 });
+    expect(fetchFake).toHaveBeenCalledTimes(2);
   });
 });
 

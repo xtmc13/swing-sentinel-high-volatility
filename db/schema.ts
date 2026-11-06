@@ -429,3 +429,10 @@ export const reconciliationIssues = mysqlTable("reconciliation_issues", {
 }, (table) => ({
   statusSeverityIdx: index("reconciliation_status_severity_idx").on(table.status, table.severity),
 }));
+
+export const exchangeRateCooldowns = mysqlTable("exchange_rate_cooldowns", {
+  source: varchar("source", { length: 16 }).primaryKey(),
+  blockedUntil: bigint("blocked_until", { mode: "number" }).notNull(),
+  reason: varchar("reason", { length: 128 }).notNull(),
+  updatedAt: timestamp("updated_at", { fsp: 3 }).notNull().defaultNow().onUpdateNow(),
+});

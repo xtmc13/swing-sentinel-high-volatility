@@ -1,5 +1,14 @@
+use std::{
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
 use swing_sentinel_core::model::PublicEvent;
 use swing_sentinel_core::public_market::{parse_public_message, BinancePublicClient};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 #[test]
 fn stream_url_contains_only_required_public_market_channels() {
@@ -69,4 +78,126 @@ fn malformed_or_cross_symbol_events_are_rejected() {
 
     let wrong_symbol = r#"{"stream":"ethusdt@aggTrade","data":{"e":"aggTrade","E":1000,"s":"BTCUSDT","p":"100.5","q":"2.5","m":false}}"#;
     assert!(parse_public_message(1001, wrong_symbol).is_err());
+}
+
+#[tokio::test]
+async fn depth_snapshot_stops_before_binance_during_shared_mainnet_cooldown() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let blocked_until = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+        + 120_000;
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = [0; 2048];
+        let size = socket.read(&mut request).await.unwrap();
+        let request = String::from_utf8_lossy(&request[..size]);
+        assert!(request.starts_with("GET /internal/binance/cooldown?source=MAINNET HTTP/1.1"));
+        let body = format!(r#"{{"blockedUntil":{blocked_until},"reason":"HTTP 429"}}"#);
+        socket
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+    });
+
+    let client = BinancePublicClient::new_with_cooldown_endpoint(
+        Duration::from_secs(1),
+        &format!("http://{address}/internal/binance/cooldown"),
+    )
+    .unwrap();
+    let error = client.depth_snapshot("BTCUSDT", 5).await.unwrap_err();
+
+    assert!(
+        error.0.contains("cooldown active"),
+        "unexpected error: {error}"
+    );
+    assert!(error.0.contains(&blocked_until.to_string()));
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn rust_rate_limit_is_reported_and_blocks_the_next_snapshot() {
+    let cooldown_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cooldown_address = cooldown_listener.local_addr().unwrap();
+    let binance_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let binance_address = binance_listener.local_addr().unwrap();
+    let reported = Arc::new(AtomicBool::new(false));
+    let server_reported = reported.clone();
+    let blocked_until = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+        + 120_000;
+
+    let cooldown_server = tokio::spawn(async move {
+        for _ in 0..3 {
+            let (mut socket, _) = cooldown_listener.accept().await.unwrap();
+            let mut request = [0; 8192];
+            let size = socket.read(&mut request).await.unwrap();
+            let request = String::from_utf8_lossy(&request[..size]);
+            let body = if request.starts_with("POST ") {
+                assert!(request.contains("/internal/binance/cooldown"));
+                assert!(request.contains("\"status\":429"));
+                assert!(request.contains("\"retry-after\":\"120\""));
+                server_reported.store(true, Ordering::SeqCst);
+                r#"{"ok":true}"#.to_owned()
+            } else if server_reported.load(Ordering::SeqCst) {
+                format!(r#"{{"blockedUntil":{blocked_until},"reason":"HTTP 429"}}"#)
+            } else {
+                "null".to_owned()
+            };
+            socket
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+        }
+    });
+    let binance_server = tokio::spawn(async move {
+        let (mut socket, _) = binance_listener.accept().await.unwrap();
+        let mut request = [0; 2048];
+        let _ = socket.read(&mut request).await.unwrap();
+        let body = r#"{"code":-1003}"#;
+        socket
+            .write_all(
+                format!(
+                    "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 120\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+    });
+
+    let client = BinancePublicClient::new_with_endpoints(
+        Duration::from_secs(1),
+        &format!("http://{binance_address}"),
+        &format!("http://{cooldown_address}/internal/binance/cooldown"),
+    )
+    .unwrap();
+    let first = client.depth_snapshot("BTCUSDT", 5).await.unwrap_err();
+    let second = client.depth_snapshot("BTCUSDT", 5).await.unwrap_err();
+
+    assert!(first.0.contains("429"), "unexpected error: {first}");
+    assert!(
+        second.0.contains("cooldown active"),
+        "unexpected error: {second}"
+    );
+    assert!(reported.load(Ordering::SeqCst));
+    cooldown_server.await.unwrap();
+    binance_server.await.unwrap();
 }

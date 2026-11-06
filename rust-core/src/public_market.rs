@@ -1,4 +1,7 @@
-use std::time::Duration;
+use std::{
+    net::IpAddr,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::Value;
@@ -17,6 +20,8 @@ const REST_BASE: &str = "https://fapi.binance.com";
 const WS_BASE: &str = "wss://fstream.binance.com/stream?streams=";
 const MAX_PUBLIC_MESSAGE_BYTES: usize = 256 * 1024;
 const MAX_SNAPSHOT_RESPONSE_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_COOLDOWN_RESPONSE_BYTES: u64 = 16 * 1024;
+const DEFAULT_COOLDOWN_ENDPOINT: &str = "http://127.0.0.1:3000/internal/binance/cooldown";
 
 #[derive(Debug)]
 pub struct PublicError(pub String);
@@ -33,19 +38,76 @@ impl std::error::Error for PublicError {}
 pub struct BinancePublicClient {
     http: reqwest::Client,
     timeout: Duration,
+    rest_base: url::Url,
+    cooldown_endpoint: url::Url,
 }
 
 impl BinancePublicClient {
     pub fn new(timeout: Duration) -> Result<Self, PublicError> {
+        Self::new_with_cooldown_endpoint(timeout, DEFAULT_COOLDOWN_ENDPOINT)
+    }
+
+    pub fn new_with_cooldown_endpoint(
+        timeout: Duration,
+        cooldown_endpoint: &str,
+    ) -> Result<Self, PublicError> {
+        Self::new_with_endpoints(timeout, REST_BASE, cooldown_endpoint)
+    }
+
+    pub fn new_with_endpoints(
+        timeout: Duration,
+        rest_base: &str,
+        cooldown_endpoint: &str,
+    ) -> Result<Self, PublicError> {
         if timeout.is_zero() {
             return Err(PublicError("public market timeout must be positive".into()));
+        }
+        let rest_base = url::Url::parse(rest_base)
+            .map_err(|_| PublicError("invalid public REST endpoint".into()))?;
+        let cooldown_endpoint = url::Url::parse(cooldown_endpoint)
+            .map_err(|_| PublicError("invalid cooldown endpoint".into()))?;
+        let cooldown_loopback = cooldown_endpoint
+            .host_str()
+            .and_then(|host| host.parse::<IpAddr>().ok())
+            .map_or(false, |address| address.is_loopback());
+        if cooldown_endpoint.scheme() != "http"
+            || !cooldown_loopback
+            || !cooldown_endpoint.username().is_empty()
+            || cooldown_endpoint.password().is_some()
+            || cooldown_endpoint.query().is_some()
+            || cooldown_endpoint.fragment().is_some()
+        {
+            return Err(PublicError(
+                "cooldown endpoint must be plain loopback HTTP".into(),
+            ));
+        }
+        let rest_loopback = rest_base
+            .host_str()
+            .and_then(|host| host.parse::<IpAddr>().ok())
+            .map_or(false, |address| address.is_loopback());
+        let binance_mainnet = rest_base.scheme() == "https"
+            && rest_base.host_str() == Some("fapi.binance.com")
+            && rest_base.port().is_none();
+        if (!rest_loopback && !binance_mainnet)
+            || (rest_loopback && rest_base.scheme() != "http")
+            || !rest_base.username().is_empty()
+            || rest_base.password().is_some()
+            || rest_base.query().is_some()
+            || rest_base.fragment().is_some()
+        {
+            return Err(PublicError("invalid public REST endpoint".into()));
         }
         let http = reqwest::Client::builder()
             .timeout(timeout)
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|error| PublicError(error.to_string()))?;
-        Ok(Self { http, timeout })
+        Ok(Self {
+            http,
+            timeout,
+            rest_base,
+            cooldown_endpoint,
+        })
     }
 
     pub fn stream_url(symbol: &str) -> String {
@@ -53,6 +115,67 @@ impl BinancePublicClient {
         format!(
             "{WS_BASE}{symbol}@aggTrade/{symbol}@bookTicker/{symbol}@depth@100ms/{symbol}@markPrice@1s/{symbol}@kline_1m"
         )
+    }
+
+    async fn ensure_cooldown_finished(&self) -> Result<(), PublicError> {
+        let mut endpoint = self.cooldown_endpoint.clone();
+        endpoint.query_pairs_mut().append_pair("source", "MAINNET");
+        let response = self
+            .http
+            .get(endpoint)
+            .send()
+            .await
+            .map_err(|error| PublicError(format!("cooldown check failed: {error}")))?
+            .error_for_status()
+            .map_err(|error| PublicError(format!("cooldown check failed: {error}")))?;
+        let cooldown = bounded_json::<Option<RawCooldown>>(response, MAX_COOLDOWN_RESPONSE_BYTES)
+            .await
+            .map_err(|error| PublicError(format!("cooldown check failed: {error}")))?;
+        let Some(cooldown) = cooldown else {
+            return Ok(());
+        };
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| PublicError("system clock is before UNIX epoch".into()))?
+            .as_millis();
+        if cooldown.blocked_until < 0 || cooldown.reason.is_empty() || cooldown.reason.len() > 128 {
+            return Err(PublicError("invalid cooldown response".into()));
+        }
+        if (cooldown.blocked_until as u128) > now {
+            return Err(PublicError(format!(
+                "Binance MAINNET cooldown active until {}: {}",
+                cooldown.blocked_until, cooldown.reason
+            )));
+        }
+        Ok(())
+    }
+
+    async fn report_rate_limit(
+        &self,
+        status: u16,
+        headers: &reqwest::header::HeaderMap,
+        body: &str,
+    ) -> Result<(), PublicError> {
+        let mut header_values = serde_json::Map::new();
+        for (name, value) in headers {
+            if let Ok(value) = value.to_str() {
+                header_values.insert(name.to_string(), Value::String(value.to_owned()));
+            }
+        }
+        self.http
+            .post(self.cooldown_endpoint.clone())
+            .json(&serde_json::json!({
+                "source": "MAINNET",
+                "status": status,
+                "headers": header_values,
+                "body": body,
+            }))
+            .send()
+            .await
+            .map_err(|error| PublicError(format!("cooldown report failed: {error}")))?
+            .error_for_status()
+            .map_err(|error| PublicError(format!("cooldown report failed: {error}")))?;
+        Ok(())
     }
 
     pub async fn depth_snapshot(
@@ -63,13 +186,26 @@ impl BinancePublicClient {
         if !valid_symbol(symbol) || ![5, 10, 20, 50, 100, 500, 1000].contains(&limit) {
             return Err(PublicError("invalid public depth request".into()));
         }
+        self.ensure_cooldown_finished().await?;
         let response = self
             .http
-            .get(format!("{REST_BASE}/fapi/v1/depth"))
+            .get(format!("{}fapi/v1/depth", self.rest_base.as_str()))
             .query(&[("symbol", symbol), ("limit", &limit.to_string())])
             .send()
             .await
-            .map_err(|error| PublicError(error.to_string()))?
+            .map_err(|error| PublicError(error.to_string()))?;
+        if response.status() == reqwest::StatusCode::IM_A_TEAPOT
+            || response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS
+        {
+            let status = response.status().as_u16();
+            let headers = response.headers().clone();
+            let body = bounded_text(response, MAX_COOLDOWN_RESPONSE_BYTES).await?;
+            self.report_rate_limit(status, &headers, &body).await?;
+            return Err(PublicError(format!(
+                "Binance REST status {status}; shared cooldown recorded"
+            )));
+        }
+        let response = response
             .error_for_status()
             .map_err(|error| PublicError(error.to_string()))?;
         let raw = bounded_json::<RawSnapshot>(response, MAX_SNAPSHOT_RESPONSE_BYTES).await?;
@@ -116,6 +252,30 @@ impl BinancePublicClient {
     }
 }
 
+async fn bounded_text(
+    mut response: reqwest::Response,
+    max_bytes: u64,
+) -> Result<String, PublicError> {
+    if response
+        .content_length()
+        .is_some_and(|size| size > max_bytes)
+    {
+        return Err(PublicError("public response exceeds response bound".into()));
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| PublicError(error.to_string()))?
+    {
+        if (body.len() as u64).saturating_add(chunk.len() as u64) > max_bytes {
+            return Err(PublicError("public response exceeds response bound".into()));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8_lossy(&body).into_owned())
+}
+
 async fn bounded_json<T: DeserializeOwned>(
     mut response: reqwest::Response,
     max_bytes: u64,
@@ -138,6 +298,13 @@ async fn bounded_json<T: DeserializeOwned>(
         body.extend_from_slice(&chunk);
     }
     serde_json::from_slice(&body).map_err(|error| PublicError(error.to_string()))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawCooldown {
+    blocked_until: i64,
+    reason: String,
 }
 
 #[derive(Deserialize)]

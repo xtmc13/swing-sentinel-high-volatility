@@ -1,6 +1,11 @@
 import { createHmac } from "node:crypto";
 import type { PositionSide } from "@contracts/trading";
 import type { DecimalString } from "./decimal";
+import {
+  binanceEndpointWeight,
+  binanceRequestBudget,
+  type BinanceRequestBudget,
+} from "../services/binanceRequestBudget";
 
 export type BinancePositionSide = PositionSide | "BOTH";
 
@@ -23,6 +28,7 @@ export interface BinanceSignedClientOptions {
   recvWindow?: number;
   maxRateLimitRetries?: number;
   requestTimeoutMs?: number;
+  budget?: BinanceRequestBudget;
 }
 
 export class BinanceSignedError extends Error {
@@ -216,6 +222,7 @@ export class BinanceSignedClient {
   private readonly recvWindow: number;
   private readonly maxRateLimitRetries: number;
   private readonly requestTimeoutMs: number;
+  private readonly budget: BinanceRequestBudget;
   private offsetMs: number | null = null;
   private timeSync: Promise<void> | null = null;
 
@@ -241,6 +248,7 @@ export class BinanceSignedClient {
     this.recvWindow = recvWindow;
     this.maxRateLimitRetries = maxRateLimitRetries;
     this.requestTimeoutMs = requestTimeoutMs;
+    this.budget = options.budget ?? binanceRequestBudget;
   }
 
   get serverTimeOffsetMs(): number | null {
@@ -381,6 +389,7 @@ export class BinanceSignedClient {
     preserveIncomeTransactionIds = false,
   ): Promise<T> {
     for (let attempt = 0; ; attempt += 1) {
+      await this.budget.beforeRequest("MAINNET", binanceEndpointWeight(path), this.now());
       const query = new URLSearchParams();
       for (const [key, value] of Object.entries(params)) {
         if (value !== undefined) query.append(key, String(value));
@@ -395,12 +404,14 @@ export class BinanceSignedClient {
         method,
         headers: withApiKey ? { "X-MBX-APIKEY": this.apiKey } : undefined,
       }, preserveIncomeTransactionIds);
+      await this.budget.recordResponse("MAINNET", response.status, response.headers, body, this.now());
 
       if (!response.ok) {
         const code = typeof body === "object" && body !== null && "code" in body
           && typeof body.code === "number" ? body.code : undefined;
         if (response.status === 429 && attempt < retries) {
-          await this.sleep(this.rateLimitDelay(response, attempt));
+          const cooldown = await this.budget.getCooldown("MAINNET");
+          await this.sleep(cooldown ? Math.max(0, cooldown.blockedUntil - this.now()) : 60_000);
           continue;
         }
         throw new BinanceSignedError(`Binance request failed with status ${response.status}`, {
@@ -452,13 +463,5 @@ export class BinanceSignedClient {
     } finally {
       if (timer) clearTimeout(timer);
     }
-  }
-
-  private rateLimitDelay(response: Response, attempt: number): number {
-    const retryAfterSeconds = Number(response.headers.get("Retry-After"));
-    if (Number.isFinite(retryAfterSeconds) && retryAfterSeconds >= 0 && response.headers.has("Retry-After")) {
-      return retryAfterSeconds * 1000;
-    }
-    return Math.min(250 * 2 ** attempt, 5000);
   }
 }

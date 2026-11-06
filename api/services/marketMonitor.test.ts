@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { BinanceFuturesClient } from "./binance";
+import { BinanceRequestBudget, InMemoryBinanceCooldownStore } from "./binanceRequestBudget";
 import { MarketMonitor, type WebSocketLike } from "./marketMonitor";
 
 const NOW = 1_800_000_000_000;
@@ -46,6 +47,7 @@ function response(body: unknown, status = 200): Response {
   return {
     ok: status >= 200 && status < 300,
     status,
+    headers: new Headers(),
     text: async () => typeof body === "string" ? body : JSON.stringify(body),
     json: async () => body,
   } as Response;
@@ -140,7 +142,12 @@ function setup(options: {
 } = {}) {
   const sockets: FakeWebSocket[] = [];
   const fetchFake = options.fetch ?? (async () => { throw new Error("unexpected REST"); }) as typeof fetch;
-  const client = new BinanceFuturesClient({ source: "MAINNET", fetch: fetchFake, now: () => now });
+  const client = new BinanceFuturesClient({
+    source: "MAINNET",
+    fetch: fetchFake,
+    now: () => now,
+    budget: new BinanceRequestBudget({ store: new InMemoryBinanceCooldownStore(), now: () => now }),
+  });
   const monitor = new MarketMonitor({
     client,
     now: () => now,

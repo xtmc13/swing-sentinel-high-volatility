@@ -1,4 +1,9 @@
 import type { Candle, DataSource, HistoricalFundingRate, Market, MarketQuality, TradingSettings } from "@contracts/trading";
+import {
+  binanceEndpointWeight,
+  binanceRequestBudget,
+  type BinanceRequestBudget,
+} from "./binanceRequestBudget";
 
 const BASES: Record<DataSource, string> = {
   MAINNET: "https://fapi.binance.com",
@@ -95,6 +100,7 @@ export interface BinanceClientOptions {
   now?: () => number;
   requestTimeoutMs?: number;
   bookStaleMs?: number;
+  budget?: BinanceRequestBudget;
 }
 
 interface SnapshotInput {
@@ -184,6 +190,7 @@ export class BinanceFuturesClient {
   private readonly now: () => number;
   private readonly requestTimeoutMs: number;
   private readonly bookStaleMs: number;
+  private readonly budget: BinanceRequestBudget;
   private responseCache = new Map<string, CacheEntry<unknown>>();
   private candleCache = new Map<string, CacheEntry<Candle[]>>();
 
@@ -193,6 +200,7 @@ export class BinanceFuturesClient {
     this.now = options.now ?? Date.now;
     this.requestTimeoutMs = options.requestTimeoutMs ?? 7000;
     this.bookStaleMs = options.bookStaleMs ?? 5000;
+    this.budget = options.budget ?? binanceRequestBudget;
   }
 
   get dataSource() { return this.source; }
@@ -212,6 +220,7 @@ export class BinanceFuturesClient {
   }
 
   private async request<T = unknown>(source: DataSource, path: string, timeout = this.requestTimeoutMs): Promise<T> {
+    await this.budget.beforeRequest(source, binanceEndpointWeight(path), this.now());
     let response: Response;
     try {
       response = await this.fetchImpl(`${BASES[source]}${path}`, { signal: AbortSignal.timeout(timeout) });
@@ -228,10 +237,12 @@ export class BinanceFuturesClient {
         if (error instanceof TypeError) throw new BinanceNetworkError(error);
         throw error;
       }
+      await this.budget.recordResponse(source, response.status, response.headers, body, this.now());
       throw new BinanceRequestError(response.status, `Binance ${response.status}: ${body.slice(0, 180)}`);
     }
     try {
       const value = await response.json();
+      await this.budget.recordResponse(source, response.status, response.headers, value, this.now());
       this.connected = true;
       return value as T;
     } catch (error) {

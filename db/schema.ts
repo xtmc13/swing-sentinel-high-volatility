@@ -436,3 +436,36 @@ export const exchangeRateCooldowns = mysqlTable("exchange_rate_cooldowns", {
   reason: varchar("reason", { length: 128 }).notNull(),
   updatedAt: timestamp("updated_at", { fsp: 3 }).notNull().defaultNow().onUpdateNow(),
 });
+
+export const marketBars = mysqlTable("market_bars", {
+  source: varchar("source", { length: 16 }).notNull(),
+  symbol: varchar("symbol", { length: 24 }).notNull(),
+  interval: varchar("interval", { length: 8 }).notNull(),
+  openTime: bigint("open_time", { mode: "number" }).notNull(),
+  closeTime: bigint("close_time", { mode: "number" }).notNull(),
+  open: money("open"),
+  high: money("high"),
+  low: money("low"),
+  close: money("close"),
+  volume: money("volume"),
+  marker: varchar("marker", { length: 32 }).notNull().default("TRADE"),
+  createdAt: timestamp("created_at", { fsp: 3 }).notNull().defaultNow(),
+  updatedAt: timestamp("updated_at", { fsp: 3 }).notNull().defaultNow().onUpdateNow(),
+}, (table) => ({
+  identityUnique: uniqueIndex("market_bars_identity_unique")
+    .on(table.source, table.symbol, table.interval, table.openTime),
+}));
+
+export const marketRecoveryCursors = mysqlTable("market_recovery_cursors", {
+  source: varchar("source", { length: 16 }).notNull(),
+  symbol: varchar("symbol", { length: 24 }).notNull(),
+  lastAggregateTradeId: bigint("last_aggregate_trade_id", { mode: "number" }),
+  lastTradeTime: bigint("last_trade_time", { mode: "number" }),
+  lastClosedTime: bigint("last_closed_time", { mode: "number" }),
+  sourceGeneration: bigint("source_generation", { mode: "number" }).notNull().default(0),
+  state: varchar("state", { length: 16 }).notNull().default("BOOTSTRAPPING"),
+  errorReason: text("error_reason"),
+  updatedAt: timestamp("updated_at", { fsp: 3 }).notNull().defaultNow().onUpdateNow(),
+}, (table) => ({
+  identityUnique: uniqueIndex("market_recovery_cursors_identity_unique").on(table.source, table.symbol),
+}));

@@ -127,6 +127,13 @@
       "when": 1793939021543,
       "tag": "0017_realtime_rate_limit",
       "breakpoints": true
+    },
+    {
+      "idx": 18,
+      "version": "5",
+      "when": 1793966851000,
+      "tag": "0018_realtime_candles",
+      "breakpoints": true
     }
   ]
 }

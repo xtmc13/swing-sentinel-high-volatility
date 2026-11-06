@@ -352,6 +352,53 @@ export class BinanceFuturesClient {
     return value;
   }
 
+  async getCandlesRange(
+    symbol: string,
+    interval: string,
+    startTime: number,
+    endTime: number,
+    limit = 1500,
+  ): Promise<Candle[]> {
+    const intervals: Record<string, number> = { "1m": 60_000, "5m": 300_000, "15m": 900_000, "1h": 3_600_000, "4h": 14_400_000 };
+    const intervalMs = intervals[interval];
+    if (!intervalMs || !Number.isSafeInteger(startTime) || !Number.isSafeInteger(endTime)
+      || startTime < 0 || endTime < startTime || !Number.isSafeInteger(limit) || limit < 1 || limit > 1500) {
+      throw new Error("Invalid candle range request");
+    }
+
+    const source = this.source;
+    const byOpenTime = new Map<number, Candle>();
+    let cursor = startTime;
+    while (cursor <= endTime) {
+      const path = `/fapi/v1/klines?symbol=${encodeURIComponent(symbol)}&interval=${interval}`
+        + `&startTime=${cursor}&endTime=${endTime}&limit=${limit}`;
+      const raw = await this.request<NumericRow[]>(source, path);
+      if (!Array.isArray(raw)) throw new Error(`Invalid candle range for ${symbol}`);
+      let lastOpen = -1;
+      for (const row of raw) {
+        const openTime = Number(row[0]);
+        const closeTime = Number(row[6]);
+        const values = [row[1], row[2], row[3], row[4], row[5]].map(Number);
+        if (!Number.isSafeInteger(openTime) || openTime < cursor || openTime > endTime
+          || openTime % intervalMs !== 0 || !Number.isSafeInteger(closeTime)
+          || closeTime !== openTime + intervalMs - 1 || values.some(value => !Number.isFinite(value))) {
+          throw new Error(`Invalid candle range row for ${symbol}`);
+        }
+        byOpenTime.set(openTime, {
+          time: openTime / 1000,
+          closeTime,
+          open: values[0], high: values[1], low: values[2], close: values[3], volume: values[4],
+        });
+        lastOpen = Math.max(lastOpen, openTime);
+      }
+      if (raw.length < limit) break;
+      const next = lastOpen + intervalMs;
+      if (lastOpen < 0 || next <= cursor) throw new Error(`Candle range made no progress for ${symbol}`);
+      cursor = next;
+    }
+    return [...byOpenTime.values()].sort((left, right) => left.time - right.time);
+  }
+
   async getBaselineCandles(symbol: string, interval = "5m", days = 7): Promise<Candle[]> {
     if (interval !== "5m" || !Number.isFinite(days) || days <= 0) throw new Error("Baseline requires a positive 5m window");
     const source = this.source;

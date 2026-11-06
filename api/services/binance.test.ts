@@ -282,3 +282,71 @@ describe("组合回测历史数据", () => {
     ]);
   });
 });
+
+describe("精确范围 K 线", () => {
+  it("按 startTime/endTime 向前分页，去重且不缓存受控恢复结果", async () => {
+    const calls: { startTime: number; endTime: number; limit: number }[] = [];
+    const startTime = NOW - 3 * INTERVAL_MS;
+    const endTime = NOW - 1;
+    const fetchFake = (async (input: string | URL | Request) => {
+      const url = new URL(String(input));
+      const pageStart = Number(url.searchParams.get("startTime"));
+      const pageEnd = Number(url.searchParams.get("endTime"));
+      const limit = Number(url.searchParams.get("limit"));
+      calls.push({ startTime: pageStart, endTime: pageEnd, limit });
+      const rows = Array.from({ length: Math.min(limit, Math.floor((pageEnd - pageStart + 1) / INTERVAL_MS)) },
+        (_, index) => candleRow(pageStart + index * INTERVAL_MS));
+      return response(rows);
+    }) as typeof fetch;
+    const client = clientWith(fetchFake);
+
+    const result = await client.getCandlesRange("BTCUSDT", "5m", startTime, endTime, 2);
+
+    expect(result.map(candle => candle.time)).toEqual([
+      startTime / 1000,
+      (startTime + INTERVAL_MS) / 1000,
+      (startTime + 2 * INTERVAL_MS) / 1000,
+    ]);
+    expect(calls).toEqual([
+      { startTime, endTime, limit: 2 },
+      { startTime: startTime + 2 * INTERVAL_MS, endTime, limit: 2 },
+    ]);
+  });
+
+  it("范围分页的每个请求都经过共享权重预算", async () => {
+    const sleeps: number[] = [];
+    const budget = new BinanceRequestBudget({
+      store: new InMemoryBinanceCooldownStore(),
+      now: () => NOW,
+      sleep: async milliseconds => { sleeps.push(milliseconds); },
+      weightLimitPerMinute: 10,
+    });
+    const startTime = NOW - 3 * INTERVAL_MS;
+    const fetchFake = (async (input: string | URL | Request) => {
+      const url = new URL(String(input));
+      const pageStart = Number(url.searchParams.get("startTime"));
+      const limit = Number(url.searchParams.get("limit"));
+      const remaining = Math.floor((NOW - 1 - pageStart + 1) / INTERVAL_MS);
+      return response(Array.from({ length: Math.min(limit, remaining) },
+        (_, index) => candleRow(pageStart + index * INTERVAL_MS)));
+    }) as typeof fetch;
+    const client = new BinanceFuturesClient({ fetch: fetchFake, now: () => NOW, budget });
+
+    await client.getCandlesRange("BTCUSDT", "5m", startTime, NOW - 1, 2);
+
+    expect(sleeps).toEqual([60_000]);
+  });
+
+  it.each([
+    ["倒置范围", NOW, NOW - 1, 100],
+    ["非整数起点", 1.5, NOW, 100],
+    ["超限 limit", 0, NOW, 1501],
+  ])("拒绝%s且不发送请求", async (_name, startTime, endTime, limit) => {
+    const fetchFake = vi.fn();
+    const client = clientWith(fetchFake as typeof fetch);
+
+    await expect(client.getCandlesRange("BTCUSDT", "5m", startTime, endTime, limit))
+      .rejects.toThrow(/invalid candle range/i);
+    expect(fetchFake).not.toHaveBeenCalled();
+  });
+});

@@ -486,6 +486,113 @@ describe("Task 6 本地实时K线策略切换", () => {
     expect(h.opened).toHaveLength(1);
   });
 
+  it("另一合约状态迁移不取消挂起的BTC收盘分析", async () => {
+    const analysisStarted = deferred();
+    const heldAnalysis = deferred<Opportunity>();
+    const h = harness({
+      symbols: ["BTCUSDT", "ETHUSDT"],
+      settings: { autoTrade: true },
+      stableSince: START - 180_000,
+      dependencies: {
+        analyzeMarket: async (item, _settings, context) => {
+          if (item.symbol === "BTCUSDT") {
+            analysisStarted.resolve();
+            return heldAnalysis.promise;
+          }
+          return opportunity(item.symbol, context?.now ?? START, context?.stateVersion ?? 0);
+        },
+      },
+    });
+    const closing = analyzeClosedSwing(h, "BTCUSDT");
+    await analysisStarted.promise;
+
+    h.states.set("ETHUSDT", { ...state("ETHUSDT", "EXTREME"), stableSince: START - 180_000 });
+    await h.engine.reevaluateRisk(["ETHUSDT"]);
+    expect(h.states.get("ETHUSDT")?.version).toBe(2);
+    heldAnalysis.resolve(opportunity("BTCUSDT", START, 0));
+    await closing;
+
+    expect(h.engine.opportunities.some((item) => item.symbol === "BTCUSDT" && item.status === "READY")).toBe(true);
+    expect(h.opened.map((item) => item.symbol)).toEqual(["BTCUSDT"]);
+  });
+
+  it("手动扫描不取消挂起的BTC收盘分析", async () => {
+    const analysisStarted = deferred();
+    const heldAnalysis = deferred<Opportunity>();
+    let btcAnalyses = 0;
+    const h = harness({
+      symbols: ["BTCUSDT", "ETHUSDT"],
+      settings: { autoTrade: true },
+      dependencies: {
+        analyzeMarket: async (item, _settings, context) => {
+          if (item.symbol === "BTCUSDT" && ++btcAnalyses === 1) {
+            analysisStarted.resolve();
+            return heldAnalysis.promise;
+          }
+          return opportunity(item.symbol, context?.now ?? START, context?.stateVersion ?? 0);
+        },
+      },
+    });
+    const closing = analyzeClosedSwing(h, "BTCUSDT");
+    await analysisStarted.promise;
+
+    await h.engine.scan(true);
+    heldAnalysis.resolve(opportunity("BTCUSDT", START, 0));
+    await closing;
+
+    expect(h.engine.opportunities.some((item) => item.symbol === "BTCUSDT" && item.status === "READY")).toBe(true);
+    expect(h.opened.map((item) => item.symbol)).toEqual(["BTCUSDT"]);
+  });
+
+  it("挂起分析期间真实数据源切换仍拒绝陈旧收盘信号", async () => {
+    const analysisStarted = deferred();
+    const heldAnalysis = deferred<Opportunity>();
+    const h = harness({
+      settings: { autoTrade: true },
+      dependencies: {
+        analyzeMarket: async () => {
+          analysisStarted.resolve();
+          return heldAnalysis.promise;
+        },
+      },
+    });
+    const closing = analyzeClosedSwing(h, "BTCUSDT");
+    await analysisStarted.promise;
+
+    h.setDataSource("TESTNET");
+    heldAnalysis.resolve(opportunity("BTCUSDT", START, 0));
+    await closing;
+
+    expect(h.engine.opportunities.some((item) => item.symbol === "BTCUSDT")).toBe(false);
+    expect(h.opened).toHaveLength(0);
+  });
+
+  it("挂起分析期间同合约状态失效仍拒绝陈旧收盘信号", async () => {
+    const analysisStarted = deferred();
+    const heldAnalysis = deferred<Opportunity>();
+    const h = harness({
+      settings: { autoTrade: true },
+      stableSince: START - 180_000,
+      dependencies: {
+        analyzeMarket: async () => {
+          analysisStarted.resolve();
+          return heldAnalysis.promise;
+        },
+      },
+    });
+    const closing = analyzeClosedSwing(h, "BTCUSDT");
+    await analysisStarted.promise;
+
+    h.states.set("BTCUSDT", { ...state("BTCUSDT", "EXTREME"), stableSince: START - 180_000 });
+    await h.engine.reevaluateRisk(["BTCUSDT"]);
+    expect(h.states.get("BTCUSDT")?.version).toBe(2);
+    heldAnalysis.resolve(opportunity("BTCUSDT", START, 0));
+    await closing;
+
+    expect(h.engine.opportunities.some((item) => item.symbol === "BTCUSDT")).toBe(false);
+    expect(h.opened).toHaveLength(0);
+  });
+
   it("常规tick不再按45秒生成SWING信号", async () => {
     const h = harness({ settings: { autoTrade: true } });
 

@@ -162,6 +162,7 @@ export class TradingEngine {
   private readonly processedSwingCloses = new Set<string>();
   private lastPositionCheck = 0;
   private generation = 0;
+  private readonly symbolGenerations = new Map<string, number>();
   private monitorKey = "";
   private marketSource: "MAINNET" | "TESTNET";
   private marketGeneration: number;
@@ -308,6 +309,7 @@ export class TradingEngine {
 
   private discardOpportunities(symbol?: string) {
     this.generation += 1;
+    if (symbol) this.symbolGenerations.set(symbol, (this.symbolGenerations.get(symbol) ?? 0) + 1);
     this.opportunities = symbol
       ? this.opportunities.filter((item) => item.symbol !== symbol)
       : [];
@@ -528,13 +530,18 @@ export class TradingEngine {
       await this.reevaluateRisk([update.symbol]);
       const current = this.states.get(update.symbol);
       if (!current || health.sourceGeneration !== this.marketGeneration) return;
-      const generation = this.generation;
+      const symbolGeneration = this.symbolGenerations.get(update.symbol) ?? 0;
       const analyzed = await this.deps.analyzeMarket(item, settings, {
         now: this.deps.now(),
         stateVersion: current.version,
         sourceGeneration: this.marketGeneration,
       }, this.deps.candles);
-      if (generation !== this.generation || analyzed.signalCloseTime !== update.candle.closeTime) return;
+      if (symbolGeneration !== (this.symbolGenerations.get(update.symbol) ?? 0)
+        || health.sourceGeneration !== this.marketGeneration
+        || analyzed.sourceGeneration !== this.marketGeneration
+        || analyzed.stateVersion !== current.version
+        || this.states.get(update.symbol)?.version !== current.version
+        || analyzed.signalCloseTime !== update.candle.closeTime) return;
 
       this.processedSwingCloses.add(closeKey);
       if (this.processedSwingCloses.size > 2_000) {

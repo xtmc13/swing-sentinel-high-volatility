@@ -730,3 +730,112 @@ describe("CandleService re-review lifecycle regressions", () => {
     }
   });
 });
+
+describe("CandleService shutdown async context", () => {
+  it("drains listener self-stop with queued same-symbol work without deadlock or stale publication", async () => {
+    const { service, client } = setup();
+    let completed = false;
+    try {
+      await service.start(["BTCUSDT"], 7);
+      const closed = vi.fn();
+      const listenerStarted = deferred();
+      const allowStop = deferred();
+      service.onClosed(async () => {
+        closed();
+        listenerStarted.resolve();
+        await allowStop.promise;
+        await service.stop();
+      });
+      await service.ingest(trade());
+      now += 60_000;
+
+      const closing = service.ingest(trade({
+        aggregateTradeId: 1001,
+        tradeTime: trade().tradeTime + 60_000,
+        eventTime: trade().eventTime + 60_000,
+      }));
+      await listenerStarted.promise;
+      const queued = service.ingest(trade({
+        aggregateTradeId: 1002,
+        tradeTime: trade().tradeTime + 61_000,
+        eventTime: trade().eventTime + 61_000,
+      }));
+      allowStop.resolve();
+      const outcome = await Promise.race([
+        Promise.allSettled([closing, queued]),
+        new Promise<"timeout">(resolve => setTimeout(() => resolve("timeout"), 100)),
+      ]);
+      if (outcome === "timeout") throw new Error("listener self-stop deadlocked behind queued same-symbol work");
+
+      for (const result of outcome) {
+        expect(result.status).toBe("rejected");
+        if (result.status === "rejected") expect(result.reason).toMatchObject({ state: "STOPPED" });
+      }
+      expect(closed).toHaveBeenCalledTimes(1);
+
+      const original = client.handler;
+      client.handler = async (...args) => (await original(...args)).map(bar =>
+        args[1] === "1m" && bar.time === (T0 + 12 * 3_600_000) / 1000 ? { ...bar, volume: 2 } : bar
+      );
+      await service.start(["BTCUSDT"], 7);
+      expect(service.getHealth("BTCUSDT").state).toBe("LIVE_STREAMING");
+      expect(closed).toHaveBeenCalledTimes(1);
+      completed = true;
+    } finally {
+      if (!completed) {
+        const index = running.indexOf(service);
+        if (index >= 0) running.splice(index, 1);
+      }
+    }
+  });
+
+  it("keeps external stop and restart pending until the active listener completes", async () => {
+    const { service, client } = setup();
+    await service.start(["BTCUSDT"], 7);
+    const closed = vi.fn();
+    const listenerStarted = deferred();
+    const finishListener = deferred();
+    service.onClosed(async () => {
+      closed();
+      listenerStarted.resolve();
+      await finishListener.promise;
+    });
+    await service.ingest(trade());
+    now += 60_000;
+
+    const closing = service.ingest(trade({
+      aggregateTradeId: 1001,
+      tradeTime: trade().tradeTime + 60_000,
+      eventTime: trade().eventTime + 60_000,
+    }));
+    await listenerStarted.promise;
+    let stopSettled = false;
+    let restarted = false;
+    const stopping = service.stop().then(() => { stopSettled = true; });
+    const original = client.handler;
+    client.handler = async (...args) => (await original(...args)).map(bar =>
+      args[1] === "1m" && bar.time === (T0 + 12 * 3_600_000) / 1000 ? { ...bar, volume: 2 } : bar
+    );
+    const restarting = (async () => {
+      await stopping;
+      await service.start(["BTCUSDT"], 7);
+      restarted = true;
+    })();
+
+    try {
+      await new Promise(resolve => setImmediate(resolve));
+      expect(stopSettled).toBe(false);
+      expect(restarted).toBe(false);
+    } finally {
+      finishListener.resolve();
+      await Promise.allSettled([closing, stopping, restarting]);
+    }
+
+    await expect(closing).rejects.toMatchObject({ state: "STOPPED" });
+    await restarting;
+    expect(stopSettled).toBe(true);
+    expect(restarted).toBe(true);
+    expect(closed).toHaveBeenCalledTimes(1);
+    expect(service.getHealth("BTCUSDT").state).toBe("LIVE_STREAMING");
+  });
+});

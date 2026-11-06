@@ -163,6 +163,27 @@ export interface Candle {
   volume: number;
 }
 
+export type CandleInterval = "1m" | "5m" | "15m" | "1h" | "4h";
+
+export interface CandleUpdate {
+  symbol: string;
+  interval: CandleInterval;
+  candle: Candle;
+  closed: boolean;
+  synthetic: boolean;
+}
+
+export interface AggregateTradeInput {
+  source: DataSource;
+  sourceGeneration: number;
+  symbol: string;
+  aggregateTradeId: number;
+  tradeTime: number;
+  eventTime: number;
+  price: number;
+  quantity: number;
+}
+
 export interface Market {
   symbol: string;
   baseAsset: string;

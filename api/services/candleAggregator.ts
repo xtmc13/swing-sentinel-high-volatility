@@ -19,6 +19,7 @@ const INTERVAL_MS: Record<CandleInterval, number> = {
 export type CandleAggregationErrorCode =
   | "INVALID_TRADE"
   | "INVALID_NOW"
+  | "INVALID_WATERMARK"
   | "STALE_SOURCE"
   | "DUPLICATE_CONFLICT"
   | "LATE_TRADE";
@@ -80,6 +81,7 @@ export class CandleAggregator {
     string,
     Map<number, AggregateTradeInput>
   >();
+  private readonly tradeWatermarks = new Map<string, number>();
 
   constructor(
     private readonly source: DataSource,
@@ -88,6 +90,14 @@ export class CandleAggregator {
 
   apply(trade: AggregateTradeInput): CandleUpdate[] {
     this.validateTrade(trade);
+
+    const watermark = this.tradeWatermarks.get(trade.symbol);
+    if (watermark !== undefined && trade.tradeTime < watermark) {
+      throw new CandleAggregationError(
+        "LATE_TRADE",
+        `Trade ${trade.aggregateTradeId} for ${trade.symbol} is older than watermark ${watermark}`
+      );
+    }
 
     const seen = this.seenTrades.get(trade.symbol);
     const previous = seen?.get(trade.aggregateTradeId);
@@ -187,6 +197,59 @@ export class CandleAggregator {
       closed: false,
       synthetic: false,
     }));
+  }
+
+  prune(beforeTradeTime: number): void {
+    if (!Number.isSafeInteger(beforeTradeTime) || beforeTradeTime < 0) {
+      throw new CandleAggregationError(
+        "INVALID_WATERMARK",
+        "Prune watermark must be a non-negative integer"
+      );
+    }
+
+    const symbols = new Set<string>(this.tradeWatermarks.keys());
+    for (const symbol of this.seenTrades.keys()) symbols.add(symbol);
+    for (const key of this.latestOpenTimes.keys()) {
+      symbols.add(key.slice(0, key.indexOf("\0")));
+    }
+
+    for (const symbol of symbols) {
+      const previous = this.tradeWatermarks.get(symbol);
+      const watermark =
+        previous === undefined
+          ? beforeTradeTime
+          : Math.max(previous, beforeTradeTime);
+      this.tradeWatermarks.set(symbol, watermark);
+
+      const seen = this.seenTrades.get(symbol);
+      if (seen) {
+        for (const [id, trade] of seen) {
+          if (trade.tradeTime < watermark) seen.delete(id);
+        }
+        if (seen.size === 0) this.seenTrades.delete(symbol);
+      }
+
+      for (const interval of CANDLE_INTERVALS) {
+        const key = bucketKey(symbol, interval);
+        if (this.candles.get(key)?.size === 0) this.candles.delete(key);
+      }
+    }
+
+    for (const marker of this.closedOpenTimes) {
+      const openSeparator = marker.lastIndexOf("\0");
+      const key = marker.slice(0, openSeparator);
+      const intervalSeparator = key.indexOf("\0");
+      const symbol = key.slice(0, intervalSeparator);
+      const interval = key.slice(intervalSeparator + 1) as CandleInterval;
+      const openTime = Number(marker.slice(openSeparator + 1));
+      const watermark = this.tradeWatermarks.get(symbol);
+      if (
+        watermark !== undefined &&
+        openTime + INTERVAL_MS[interval] - 1 < watermark
+      ) {
+        this.closedOpenTimes.delete(marker);
+      }
+    }
   }
 
   closeDue(now: number): CandleUpdate[] {

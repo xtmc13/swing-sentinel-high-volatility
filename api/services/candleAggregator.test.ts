@@ -335,3 +335,105 @@ describe("CandleAggregator", () => {
     expect(next[0].candle).toMatchObject({ close: 101, volume: 3 });
   });
 });
+
+describe("CandleAggregator pruning", () => {
+  it("rejects an old duplicate after its detailed trade record is pruned", () => {
+    const aggregator = new CandleAggregator("MAINNET", 7);
+    aggregator.apply(trade());
+    expect(aggregator.closeDue(T0 + INTERVAL_MS["4h"])).toHaveLength(5);
+
+    aggregator.prune(T0 + INTERVAL_MS["4h"]);
+
+    expectAnomaly(() => aggregator.apply(trade()), "LATE_TRADE");
+  });
+
+  it("rejects a previously unseen late trade after closed markers are pruned", () => {
+    const aggregator = new CandleAggregator("MAINNET", 7);
+    aggregator.apply(trade());
+    aggregator.closeDue(T0 + INTERVAL_MS["4h"]);
+
+    aggregator.prune(T0 + INTERVAL_MS["4h"]);
+
+    expectAnomaly(
+      () =>
+        aggregator.apply(
+          trade({
+            aggregateTradeId: 999,
+            tradeTime: T0 + 1000,
+            eventTime: T0 + 1001,
+          })
+        ),
+      "LATE_TRADE"
+    );
+  });
+
+  it("never moves a symbol watermark backwards", () => {
+    const aggregator = new CandleAggregator("MAINNET", 7);
+    aggregator.apply(trade());
+    aggregator.closeDue(T0 + INTERVAL_MS["4h"]);
+    aggregator.prune(T0 + INTERVAL_MS["4h"]);
+
+    aggregator.prune(T0 + 60_000);
+
+    expectAnomaly(
+      () =>
+        aggregator.apply(
+          trade({
+            aggregateTradeId: 101,
+            tradeTime: T0 + 60_000,
+            eventTime: T0 + 60_001,
+          })
+        ),
+      "LATE_TRADE"
+    );
+  });
+
+  it("retains forming candles while pruning their old detailed trade records", () => {
+    const aggregator = new CandleAggregator("MAINNET", 7);
+    aggregator.apply(trade());
+
+    aggregator.prune(T0 + INTERVAL_MS["4h"]);
+
+    const closed = aggregator.closeDue(T0 + INTERVAL_MS["4h"]);
+    expect(closed).toHaveLength(5);
+    for (const update of closed) {
+      expect(update.candle).toMatchObject({ open: 100, close: 100, volume: 2 });
+    }
+  });
+
+  it("keeps watermarks and pruned IDs independent between symbols", () => {
+    const aggregator = new CandleAggregator("MAINNET", 7);
+    aggregator.apply(trade());
+    aggregator.closeDue(T0 + INTERVAL_MS["4h"]);
+    aggregator.prune(T0 + INTERVAL_MS["4h"]);
+
+    expect(aggregator.apply(trade({ symbol: "ETHUSDT" }))).toHaveLength(5);
+    expect(aggregator.apply(trade({ symbol: "ETHUSDT" }))).toEqual([]);
+    expectAnomaly(() => aggregator.apply(trade()), "LATE_TRADE");
+  });
+
+  it("keeps detailed records and closed markers at the exact watermark", () => {
+    const aggregator = new CandleAggregator("MAINNET", 7);
+    aggregator.apply(trade());
+    aggregator.closeDue(T0 + 60_000);
+
+    aggregator.prune(T0);
+
+    expect(aggregator.apply(trade())).toEqual([]);
+    expectAnomaly(
+      () => aggregator.apply(trade({ aggregateTradeId: 101 })),
+      "LATE_TRADE"
+    );
+  });
+
+  it.each([Number.NaN, Number.POSITIVE_INFINITY, -1, 1.5])(
+    "rejects invalid watermark %s without pruning trade records",
+    watermark => {
+      const aggregator = new CandleAggregator("MAINNET", 7);
+      aggregator.apply(trade());
+
+      expectAnomaly(() => aggregator.prune(watermark), "INVALID_WATERMARK");
+      expect(aggregator.apply(trade())).toEqual([]);
+    }
+  );
+});

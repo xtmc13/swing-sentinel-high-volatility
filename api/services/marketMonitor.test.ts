@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { AggregateTradeInput, Candle, CandleInterval, DataSource } from "@contracts/trading";
 import { BinanceFuturesClient } from "./binance";
 import { BinanceRequestBudget, InMemoryBinanceCooldownStore } from "./binanceRequestBudget";
 import { MarketMonitor, type WebSocketLike } from "./marketMonitor";
@@ -102,34 +103,105 @@ function markEvent(symbol: string, eventTime = NOW) {
   };
 }
 
-function klineEvent(symbol: string, closed: boolean, eventTime = NOW) {
+function tradeEvent(
+  symbol: string,
+  aggregateTradeId = 100,
+  tradeTime = NOW,
+  eventTime = NOW,
+  price = "100.25",
+  quantity = "2.5",
+) {
   return {
-    stream: `${symbol.toLowerCase()}@kline_1m`,
+    stream: `${symbol.toLowerCase()}@aggTrade`,
     data: {
-      e: "kline",
+      e: "aggTrade",
       E: eventTime,
       s: symbol,
-      k: {
-        t: eventTime - 60_000,
-        T: eventTime - 1,
-        s: symbol,
-        i: "1m",
-        f: 100,
-        L: 200,
-        o: "99",
-        c: "100",
-        h: "101",
-        l: "98",
-        v: "123",
-        n: 101,
-        x: closed,
-        q: "12300",
-        V: "60",
-        Q: "6000",
-        B: "0",
-      },
+      a: aggregateTradeId,
+      p: price,
+      q: quantity,
+      f: aggregateTradeId * 2,
+      l: aggregateTradeId * 2 + 1,
+      T: tradeTime,
+      m: false,
+      M: true,
     },
   };
+}
+
+class FakeCandleService {
+  readonly starts: { symbols: string[]; sourceGeneration: number }[] = [];
+  readonly trades: AggregateTradeInput[] = [];
+  readonly reconnects: string[] = [];
+  stopCalls = 0;
+  private readonly runtimes = new Map<string, {
+    sourceGeneration: number;
+    state: "BOOTSTRAPPING" | "LIVE_STREAMING" | "RECOVERING" | "STOPPED";
+    lastTrade: AggregateTradeInput | null;
+    recoveryCount: number;
+  }>();
+
+  constructor(private readonly source: DataSource = "MAINNET") {}
+
+  async start(symbols: string[], sourceGeneration: number) {
+    this.starts.push({ symbols: [...symbols], sourceGeneration });
+    for (const symbol of symbols) {
+      this.runtimes.set(symbol, { sourceGeneration, state: "LIVE_STREAMING", lastTrade: null, recoveryCount: 0 });
+    }
+  }
+
+  async stop() {
+    this.stopCalls += 1;
+    for (const runtime of this.runtimes.values()) runtime.state = "STOPPED";
+  }
+
+  async ingest(trade: AggregateTradeInput) {
+    this.trades.push({ ...trade });
+    const runtime = this.runtimes.get(trade.symbol);
+    if (runtime) runtime.lastTrade = { ...trade };
+  }
+
+  async handleReconnect(symbol: string) {
+    this.reconnects.push(symbol);
+    const runtime = this.runtimes.get(symbol);
+    if (runtime) {
+      runtime.state = "RECOVERING";
+      runtime.recoveryCount += 1;
+    }
+  }
+
+  getHealth(symbol: string) {
+    const runtime = this.runtimes.get(symbol);
+    return {
+      symbol,
+      source: this.source,
+      sourceGeneration: runtime?.sourceGeneration ?? 0,
+      state: runtime?.state ?? "STOPPED",
+      errorReason: null,
+      lastAggregateTradeId: runtime?.lastTrade?.aggregateTradeId ?? null,
+      lastTradeTime: runtime?.lastTrade?.tradeTime ?? null,
+      lastClosedTime: null,
+      lastReconciledTime: null,
+      recoveryCount: runtime?.recoveryCount ?? 0,
+      bufferedTrades: 0,
+    };
+  }
+
+  getFormingCandle(symbol: string, interval: CandleInterval): Candle | null {
+    const runtime = this.runtimes.get(symbol);
+    if (!runtime?.lastTrade || runtime.state !== "LIVE_STREAMING") return null;
+    const openTimeMs = Math.floor(runtime.lastTrade.tradeTime / 60_000) * 60_000;
+    void interval;
+    return {
+      time: openTimeMs / 1000,
+      closeTime: openTimeMs + 59_999,
+      open: runtime.lastTrade.price,
+      high: runtime.lastTrade.price,
+      low: runtime.lastTrade.price,
+      close: runtime.lastTrade.price,
+      volume: runtime.lastTrade.quantity,
+    };
+  }
 }
 
 const monitors: MarketMonitor[] = [];
@@ -141,6 +213,7 @@ function setup(options: {
   maxStreamsPerConnection?: number;
 } = {}) {
   const sockets: FakeWebSocket[] = [];
+  const candles = new FakeCandleService();
   const fetchFake = options.fetch ?? (async () => { throw new Error("unexpected REST"); }) as typeof fetch;
   const client = new BinanceFuturesClient({
     source: "MAINNET",
@@ -150,6 +223,7 @@ function setup(options: {
   });
   const monitor = new MarketMonitor({
     client,
+    candleService: candles,
     now: () => now,
     webSocketFactory: (url) => {
       const socket = new FakeWebSocket(url);
@@ -162,7 +236,7 @@ function setup(options: {
   });
   monitors.push(monitor);
   monitor.start(options.symbols ?? ["BTCUSDT"]);
-  return { monitor, sockets, client };
+  return { monitor, sockets, client, candles };
 }
 
 function freshRestFetch(input: string | URL | Request): Promise<Response> {
@@ -182,7 +256,7 @@ function openAndFeed(sockets: FakeWebSocket[], symbols: string[], oneMinuteTime 
     const lower = symbol.toLowerCase();
     sockets.find((socket) => socket.url.includes(`${lower}@bookTicker`))?.message(bookEvent(symbol, 1, now));
     sockets.find((socket) => socket.url.includes(`${lower}@markPrice@1s`))?.message(markEvent(symbol, now));
-    sockets.find((socket) => socket.url.includes(`${lower}@kline_1m`))?.message(klineEvent(symbol, false, oneMinuteTime));
+    sockets.find((socket) => socket.url.includes(`${lower}@aggTrade`))?.message(tradeEvent(symbol, 100, oneMinuteTime, now));
   }
 }
 
@@ -193,32 +267,100 @@ afterEach(() => {
 });
 
 describe("WebSocket 快速风险监测", () => {
-  it("将盘口路由到 public、1M K 线和 1 秒标记价路由到 market 并按流数分连接", () => {
+  it("Task 5 将 aggTrade 和标记价路由到 market、盘口保留 public 并按流数分连接", () => {
     const { sockets } = setup({ symbols: ["BTCUSDT", "ETHUSDT"], maxStreamsPerConnection: 3 });
 
     expect(sockets).toHaveLength(4);
     expect(sockets.map((socket) => socket.url)).toEqual([
-      "wss://fstream.binance.com/market/stream?streams=btcusdt@kline_1m/btcusdt@markPrice@1s",
+      "wss://fstream.binance.com/market/stream?streams=btcusdt@aggTrade/btcusdt@markPrice@1s",
       "wss://fstream.binance.com/public/stream?streams=btcusdt@bookTicker",
-      "wss://fstream.binance.com/market/stream?streams=ethusdt@kline_1m/ethusdt@markPrice@1s",
+      "wss://fstream.binance.com/market/stream?streams=ethusdt@aggTrade/ethusdt@markPrice@1s",
       "wss://fstream.binance.com/public/stream?streams=ethusdt@bookTicker",
     ]);
   });
 
-  it("1M 数据无论是否收盘都只用于风险预警，不能成为正式入场信号", () => {
-    const { monitor, sockets } = setup();
+  it("Task 5 完整转发原始成交身份并只统计真实 aggTrade ID 缺口", async () => {
+    const { monitor, sockets, candles } = setup();
     sockets[0].open();
-    sockets[0].message(klineEvent("BTCUSDT", false));
+    sockets[0].message(tradeEvent("BTCUSDT", 100, NOW - 5, NOW - 4, "100.25", "2.5"));
+    await vi.waitFor(() => expect(candles.trades).toHaveLength(1));
+
+    expect(candles.trades[0]).toEqual({
+      source: "MAINNET",
+      sourceGeneration: 0,
+      symbol: "BTCUSDT",
+      aggregateTradeId: 100,
+      tradeTime: NOW - 5,
+      eventTime: NOW - 4,
+      price: 100.25,
+      quantity: 2.5,
+    });
+    expect(monitor.getSymbolMetrics("BTCUSDT")).toMatchObject({ missedMessages: 0, lastTradeAt: NOW - 5 });
+
+    sockets[0].message(tradeEvent("BTCUSDT", 103, NOW - 3, NOW - 2));
+    sockets[0].message(tradeEvent("BTCUSDT", 103, NOW - 3, NOW - 2));
+    await vi.waitFor(() => expect(candles.trades).toHaveLength(3));
+    expect(monitor.getSymbolMetrics("BTCUSDT")?.missedMessages).toBe(2);
+    expect(monitor.getMetrics()).toMatchObject({ missedMessages: 2, lastTradeAt: NOW - 3 });
+  });
+
+  it("Task 5 非法成交不进入 CandleService 或伪造缺口指标", () => {
+    const { monitor, sockets, candles } = setup();
+    sockets[0].open();
+    const invalid = tradeEvent("BTCUSDT");
+    invalid.data.p = "0";
+    sockets[0].message(invalid);
+
+    expect(candles.trades).toEqual([]);
+    expect(monitor.getMetrics().messages).toBe(0);
+    expect(monitor.getSymbolMetrics("BTCUSDT")?.missedMessages).toBeNull();
+  });
+
+  it("Task 5 跨源 restart 后旧 socket 成交被隔离且新源代际完整转发", async () => {
+    const { monitor, sockets, client, candles } = setup();
+    const oldMarket = sockets[0];
+    oldMarket.open();
+    client.setDataSource("TESTNET");
+    monitor.start(["BTCUSDT"]);
+    oldMarket.message(tradeEvent("BTCUSDT", 9));
+
+    const currentMarket = sockets[2];
+    currentMarket.open();
+    currentMarket.message(tradeEvent("BTCUSDT", 10));
+    await vi.waitFor(() => expect(candles.trades).toHaveLength(1));
+    expect(candles.trades[0]).toMatchObject({ source: "TESTNET", sourceGeneration: 1, aggregateTradeId: 10 });
+  });
+
+  it("Task 5 只有真实 MARKET 重连触发恢复，418 错误不制造 REST 恢复风暴", async () => {
+    vi.useFakeTimers();
+    const fetchFake = vi.fn(async () => { throw new Error("unexpected REST"); }) as typeof fetch;
+    const { monitor, sockets, candles } = setup({ fetch: fetchFake });
+    sockets[0].open();
+    sockets[0].disconnect();
+    await vi.advanceTimersByTimeAsync(1000);
+    sockets[2].open();
+    await vi.waitFor(() => expect(candles.reconnects).toEqual(["BTCUSDT"]));
+
+    sockets[2].emit("error", { message: "418 IP banned" });
+    sockets[2].emit("error", { message: "418 IP banned" });
+    expect(candles.reconnects).toEqual(["BTCUSDT"]);
+    expect(fetchFake).not.toHaveBeenCalled();
+    expect(monitor.getSymbolMetrics("BTCUSDT")).toMatchObject({
+      recoveryCount: 1,
+      recoveryState: "RECOVERING",
+      lastRecoveryAt: NOW,
+    });
+    expect(monitor.getMetrics().recoveryCount).toBe(1);
+  });
+
+  it("Task 5 本地 forming 1M 只用于风险预警，不能成为正式入场信号", async () => {
+    const { monitor, sockets, candles } = setup();
+    sockets[0].open();
+    sockets[0].message(tradeEvent("BTCUSDT"));
+    await vi.waitFor(() => expect(candles.trades).toHaveLength(1));
 
     expect(monitor.getSymbolMetrics("BTCUSDT")?.oneMinute).toMatchObject({
       closed: false,
-      usage: "RISK_ONLY",
-      formalSignalEligible: false,
-    });
-
-    sockets[0].message(klineEvent("BTCUSDT", true));
-    expect(monitor.getSymbolMetrics("BTCUSDT")?.oneMinute).toMatchObject({
-      closed: true,
       usage: "RISK_ONLY",
       formalSignalEligible: false,
     });
@@ -238,21 +380,21 @@ describe("WebSocket 快速风险监测", () => {
     expect(monitor.getMetrics()).toMatchObject({ sourceHealthy: true, degradedSymbols: 1, openConnections: 3 });
   });
 
-  it("新鲜 REST 补全可在 WebSocket 未恢复时启动并保持稳定计时", async () => {
+  it("REST 只补盘口和标记价，缺少本地 1M 时不伪造质量恢复", async () => {
     const { monitor, sockets } = setup({ fetch: freshRestFetch as typeof fetch });
     sockets[0].open();
     sockets[0].disconnect();
 
     await monitor.recoverDegraded();
     const recovered = monitor.getSymbolMetrics("BTCUSDT");
-    expect(recovered).toMatchObject({ connected: false, degraded: false, stableSince: NOW });
-    expect(recovered?.quality.valid).toBe(true);
-    expect(recovered?.oneMinute).not.toBeNull();
-    expect(recovered?.quality.candleAgeMs).toBe(60_000);
+    expect(recovered).toMatchObject({ connected: false, degraded: true, stableSince: null });
+    expect(recovered?.snapshot).toMatchObject({ bid: 99, ask: 101, markPrice: 100 });
+    expect(recovered?.quality.valid).toBe(false);
+    expect(recovered?.oneMinute).toBeNull();
 
     now += 1000;
     await monitor.recoverDegraded();
-    expect(monitor.getSymbolMetrics("BTCUSDT")?.stableSince).toBe(NOW);
+    expect(monitor.getSymbolMetrics("BTCUSDT")?.stableSince).toBeNull();
   });
 
   it("重连保留延迟和消息指标并将丢包明确标为不可用", async () => {
@@ -392,33 +534,35 @@ describe("WebSocket 快速风险监测", () => {
     expect(monitor.getSymbolMetrics("BTCUSDT")?.quality.reasons).toContain("缺少1M数据");
   });
 
-  it("保留 1M 超过 90 秒时通过新鲜 REST 1M 完成恢复", async () => {
-    const { monitor, sockets } = setup({ fetch: freshRestFetch as typeof fetch });
+  it("本地 1M 超过 90 秒时 REST 盘口补全不会替换或刷新它", async () => {
+    const fetchFake = vi.fn(freshRestFetch) as typeof fetch;
+    const { monitor, sockets } = setup({ fetch: fetchFake });
     openAndFeed(sockets, ["BTCUSDT"]);
-    sockets[0].message(klineEvent("BTCUSDT", false));
     sockets[0].disconnect();
     now += 90_001;
 
     expect(monitor.getSymbolMetrics("BTCUSDT")?.quality).toMatchObject({ valid: false, candleAgeMs: 90_001 });
     await monitor.recoverDegraded();
 
-    expect(monitor.getSymbolMetrics("BTCUSDT")).toMatchObject({ degraded: false, stableSince: now });
-    expect(monitor.getSymbolMetrics("BTCUSDT")?.quality).toMatchObject({ valid: true, candleAgeMs: 60_000 });
+    expect(monitor.getSymbolMetrics("BTCUSDT")).toMatchObject({ degraded: true, stableSince: null });
+    expect(monitor.getSymbolMetrics("BTCUSDT")?.quality).toMatchObject({ valid: false, candleAgeMs: 90_001 });
     expect(monitor.getSymbolMetrics("BTCUSDT")?.oneMinute?.formalSignalEligible).toBe(false);
+    expect(fetchFake).not.toHaveBeenCalledWith(expect.stringContaining("/fapi/v1/klines"), expect.anything());
   });
 
-  it("1M 在 90 秒有效、90 秒加 1 毫秒降级并清除稳定计时", () => {
+  it("本地 1M 在 90 秒有效、90 秒加 1 毫秒降级并清除稳定计时", () => {
     const { monitor, sockets } = setup();
     openAndFeed(sockets, ["BTCUSDT"]);
-    sockets[0].message(klineEvent("BTCUSDT", false));
 
     now += 90_000;
-    openAndFeed(sockets, ["BTCUSDT"]);
+    sockets[0].message(bookEvent("BTCUSDT", 2, now));
+    sockets[0].message(markEvent("BTCUSDT", now));
     expect(monitor.getSymbolMetrics("BTCUSDT")?.quality).toMatchObject({ valid: true, candleAgeMs: 90_000 });
     expect(monitor.getSymbolMetrics("BTCUSDT")?.stableSince).toBe(now);
 
     now += 1;
-    openAndFeed(sockets, ["BTCUSDT"]);
+    sockets[0].message(bookEvent("BTCUSDT", 3, now));
+    sockets[0].message(markEvent("BTCUSDT", now));
     expect(monitor.getSymbolMetrics("BTCUSDT")?.quality).toMatchObject({ valid: false, candleAgeMs: 90_001 });
     expect(monitor.getSymbolMetrics("BTCUSDT")?.stableSince).toBeNull();
   });
@@ -522,24 +666,15 @@ describe("WebSocket 快速风险监测", () => {
     expect(monitor.getSymbolMetrics("ETHUSDT")).toMatchObject({ degraded: false, stableSince: NOW });
   });
 
-  it("HTTP 200 错误形状 1M 响应产生的局部 TypeError 不降级共享源", async () => {
-    const symbols = ["BTCUSDT", "ETHUSDT"];
-    const fetchFake = (async (input: string | URL | Request) => {
-      const url = new URL(String(input));
-      if (url.pathname === "/fapi/v1/klines") return response({ unexpected: true });
-      return freshRestFetch(input);
-    }) as typeof fetch;
-    const { monitor, sockets } = setup({ symbols, fetch: fetchFake });
-    openAndFeed(sockets, symbols);
-    sockets[0].message(klineEvent("BTCUSDT", false));
-    now += 90_001;
-    openAndFeed(sockets, ["ETHUSDT"], now);
+  it("aggTrade 和盘口新鲜时恢复检查不发起任何 K 线 REST", async () => {
+    const fetchFake = vi.fn(freshRestFetch) as typeof fetch;
+    const { monitor, sockets } = setup({ fetch: fetchFake });
+    openAndFeed(sockets, ["BTCUSDT"]);
 
-    await monitor.recoverDegraded(["BTCUSDT"]);
+    await monitor.recoverDegraded();
 
-    expect(monitor.getMetrics().sourceHealthy).toBe(true);
-    expect(monitor.getSymbolMetrics("BTCUSDT")).toMatchObject({ degraded: true, stableSince: null });
-    expect(monitor.getSymbolMetrics("ETHUSDT")).toMatchObject({ degraded: false, stableSince: now });
+    expect(monitor.getSymbolMetrics("BTCUSDT")?.quality.valid).toBe(true);
+    expect(fetchFake).not.toHaveBeenCalled();
   });
 
   it("HTTP 5xx 保留共享源故障降级整个池", async () => {

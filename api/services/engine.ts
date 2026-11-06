@@ -66,6 +66,13 @@ export interface EngineMarketClient {
   getMarkets(settings: TradingSettings): Promise<Market[]>;
   getMarketSnapshot(symbol: string): ReturnType<typeof binance.getMarketSnapshot>;
   getCandles(symbol: string, interval: string, limit?: number): ReturnType<typeof binance.getCandles>;
+  getCandlesRange?(
+    symbol: string,
+    interval: string,
+    startTime: number,
+    endTime: number,
+    limit?: number,
+  ): ReturnType<typeof binance.getCandlesRange>;
   getBaselineCandles(symbol: string, interval: "5m", days: number): ReturnType<typeof binance.getBaselineCandles>;
 }
 
@@ -138,6 +145,7 @@ export class TradingEngine {
   private lastPositionCheck = 0;
   private generation = 0;
   private monitorKey = "";
+  private monitoredOpenPositions: PositionView[] = [];
   private marketSource: "MAINNET" | "TESTNET";
   private marketGeneration: number;
   private states = new Map<string, VolatilityState>();
@@ -204,11 +212,11 @@ export class TradingEngine {
     return this.markets.filter((item) => item.eligible).slice(0, settings.universeSize);
   }
 
-  private syncMonitor(settings: TradingSettings) {
-    const symbols = this.candidates(settings).map((item) => item.symbol);
+  private async syncMonitor(settings: TradingSettings) {
+    const scanSymbols = this.candidates(settings).map((item) => item.symbol);
     let sourceChanged = false;
     if (this.marketSource !== this.deps.market.dataSource || this.marketGeneration !== this.deps.market.sourceGeneration) {
-      for (const symbol of new Set([...this.states.keys(), ...symbols])) this.invalidatedStateSymbols.add(symbol);
+      for (const symbol of new Set([...this.states.keys(), ...scanSymbols])) this.invalidatedStateSymbols.add(symbol);
       this.states.clear();
       this.failedRiskSymbols.clear();
       this.atrBaselines.clear();
@@ -225,9 +233,16 @@ export class TradingEngine {
       this.marketGeneration = this.deps.market.sourceGeneration;
       sourceChanged = true;
     }
+    const openPositions = await this.deps.getOpenPositions();
+    this.monitoredOpenPositions = openPositions;
+    const symbols = [...new Set([
+      ...scanSymbols,
+      ...openPositions.map((position) => position.symbol.toUpperCase()),
+    ])];
     const key = `${this.deps.market.dataSource}:${this.deps.market.sourceGeneration}:${symbols.join(",")}`;
-    if (symbols.length && key !== this.monitorKey) {
-      this.deps.monitor.start(symbols);
+    if (key !== this.monitorKey) {
+      if (symbols.length > 0) this.deps.monitor.start(symbols);
+      else this.deps.monitor.stop();
       this.monitorKey = key;
     }
     return sourceChanged;
@@ -236,7 +251,7 @@ export class TradingEngine {
   async refreshMarkets() {
     const settings = await this.deps.getSettings();
     this.markets = await this.deps.market.getMarkets(settings);
-    const sourceChanged = this.syncMonitor(settings);
+    const sourceChanged = await this.syncMonitor(settings);
     if (sourceChanged) await this.reevaluateRisk(this.candidates(settings).map((item) => item.symbol));
     return this.markets;
   }
@@ -391,12 +406,19 @@ export class TradingEngine {
     return values.length >= 2 ? values[Math.ceil(values.length * 0.8) - 1] : Number.NaN;
   }
 
-  async receiveMomentumFrame(frame: MomentumFeatureFrame): Promise<void> {
+  isMomentumSourceAllowed() {
+    return this.deps.market.dataSource === "MAINNET";
+  }
+
+  async receiveMomentumFrame(frame: MomentumFeatureFrame): Promise<{ ok: true } | { ok: false; reason: string }> {
+    if (!this.isMomentumSourceAllowed()) return { ok: false, reason: "Rust MOMENTUM 仅支持 MAINNET" };
     this.recordMomentumVolatility(frame);
     await this.executionCoordinator.receiveMomentumFrame(frame);
+    return { ok: true };
   }
 
   async receiveMomentumCandidate(input: MomentumCandidate): Promise<MomentumEvaluation> {
+    if (!this.isMomentumSourceAllowed()) return { ok: false, reason: "Rust MOMENTUM 仅支持 MAINNET" };
     const settings = await this.deps.getSettings();
     if (!settings.momentumEnabled || settings.strategyMode === "SWING") {
       return { ok: false, reason: "动量模式已关闭" };
@@ -518,13 +540,17 @@ export class TradingEngine {
       this.lastScanAt = new Date(this.deps.now()).toISOString();
 
       if (settings.autoTrade) {
+        let useMonitoredPositions = true;
         for (const item of this.opportunities.filter((candidate) => candidate.status === "READY")) {
           if (generation !== this.generation || !this.canUseSignal(item)) {
             this.discardOpportunities(item.symbol);
             continue;
           }
           try {
-            const openRows = await this.deps.getOpenPositions();
+            const openRows = useMonitoredPositions
+              ? this.monitoredOpenPositions
+              : await this.deps.getOpenPositions();
+            useMonitoredPositions = false;
             if (generation !== this.generation || !this.canUseSignal(item)) {
               this.discardOpportunities(item.symbol);
               continue;
@@ -566,7 +592,7 @@ export class TradingEngine {
     try {
       const settings = await this.deps.getSettings();
       if (!this.markets.length) await this.refreshMarkets();
-      else this.syncMonitor(settings);
+      else await this.syncMonitor(settings);
 
       const protectedMode = !this.sourceHealthy()
         || [...this.states.values()].some((item) => item.mode !== "NORMAL");

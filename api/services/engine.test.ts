@@ -6,6 +6,7 @@ import {
   type Market,
   type MarketQuality,
   type Opportunity,
+  type PositionView,
   type TradingSettings,
   type VolatilityState,
 } from "@contracts/trading";
@@ -91,6 +92,31 @@ function state(symbol: string, mode: VolatilityState["mode"] = "NORMAL"): Volati
   };
 }
 
+function position(symbol: string): PositionView {
+  return {
+    id: `position-${symbol}`,
+    symbol,
+    side: "LONG",
+    qty: 1,
+    initialQty: 1,
+    entryPrice: 100,
+    markPrice: 101,
+    stopPrice: 99,
+    targetPrice: 103,
+    liquidationPrice: 80,
+    leverage: 2,
+    margin: 50,
+    unrealizedPnl: 1,
+    unrealizedPct: 2,
+    realizedPnl: 0,
+    openedAt: new Date(START - 1000).toISOString(),
+    holdingMinutes: 1,
+    rMultiple: 0.1,
+    valuationValid: true,
+    exitPending: false,
+  };
+}
+
 const account: AccountSnapshot = {
   equity: 100_000,
   cash: 100_000,
@@ -138,11 +164,15 @@ function harness(options: HarnessOptions = {}) {
   let analyses = 0;
   let managed = 0;
   let monitorStarts = 0;
+  const monitoredSymbols: string[][] = [];
   let sourceHealthy = options.sourceHealthy ?? true;
   let dataSource: "MAINNET" | "TESTNET" = "MAINNET";
   let sourceGeneration = 0;
   const monitor: EngineMonitor = {
-    start: () => { monitorStarts += 1; },
+    start: (started) => {
+      monitorStarts += 1;
+      monitoredSymbols.push([...started]);
+    },
     stop: () => undefined,
     getMetrics: () => ({
       running: true,
@@ -240,6 +270,7 @@ function harness(options: HarnessOptions = {}) {
     analyses: () => analyses,
     managed: () => managed,
     monitorStarts: () => monitorStarts,
+    monitoredSymbols,
     setSourceHealthy: (healthy: boolean) => { sourceHealthy = healthy; },
     setDataSource: (source: "MAINNET" | "TESTNET") => {
       dataSource = source;
@@ -446,7 +477,7 @@ describe("三态引擎编排", () => {
 
   it("引擎持仓数量只读取 coordinator，包含 live positions", async () => {
     const open = vi.fn(async () => ({ ok: true as const, positionId: "position", reason: "不应开仓" }));
-    const positions = vi.fn(async () => [{} as never]);
+    const positions = vi.fn(async () => [position("BTCUSDT")]);
     const getOpenPositions = vi.fn(async () => []);
     const h = harness({
       settings: { autoTrade: true, maxPositions: 1 },
@@ -960,6 +991,49 @@ describe("三态引擎编排", () => {
     await h.engine.scan(true);
 
     expect(admission).toBe(false);
+  });
+
+  it("Task 5 扫描池与 OPEN 持仓保持订阅并集，退出事务结束后才移除", async () => {
+    const openPosition = position("ETHUSDT");
+    let positions = [openPosition];
+    const h = harness({ dependencies: { getOpenPositions: async () => positions } });
+
+    await h.engine.refreshMarkets();
+    expect(h.monitoredSymbols.at(-1)).toEqual(["BTCUSDT", "ETHUSDT"]);
+
+    positions = [{ ...openPosition, exitPending: true }];
+    await h.engine.refreshMarkets();
+    expect(h.monitoredSymbols).toHaveLength(1);
+    expect(h.monitoredSymbols[0]).toContain("ETHUSDT");
+
+    positions = [];
+    await h.engine.refreshMarkets();
+    expect(h.monitoredSymbols.at(-1)).toEqual(["BTCUSDT"]);
+  });
+
+  it("Task 5 TESTNET 拒绝 Rust MOMENTUM frame 和 candidate 且不进入协调器", async () => {
+    const observeMomentumFrame = vi.fn(async () => undefined);
+    const receiveMomentumFrame = vi.fn(async () => undefined);
+    const coordinator = {
+      open: vi.fn(),
+      observeMomentumFrame,
+      receiveMomentumFrame,
+      positions: vi.fn(async () => []),
+    };
+    const h = harness({
+      settings: { momentumEnabled: true, strategyMode: "MOMENTUM" },
+      dependencies: { executionCoordinator: coordinator as never },
+    });
+    h.setDataSource("TESTNET");
+
+    const candidate = await h.engine.receiveMomentumCandidate(momentumCandidateForTest());
+    const frame = await h.engine.receiveMomentumFrame(momentumCandidateForTest().frame);
+
+    expect(candidate).toEqual({ ok: false, reason: "Rust MOMENTUM 仅支持 MAINNET" });
+    expect(frame).toEqual({ ok: false, reason: "Rust MOMENTUM 仅支持 MAINNET" });
+    expect(observeMomentumFrame).not.toHaveBeenCalled();
+    expect(receiveMomentumFrame).not.toHaveBeenCalled();
+    expect(h.analyses()).toBe(0);
   });
 
   it("重复 startAutomation 调用只保留一个 interval 和一套自动化", async () => {

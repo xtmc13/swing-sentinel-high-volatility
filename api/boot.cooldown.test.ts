@@ -1,6 +1,11 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
-vi.mock("./services/engine", () => ({ startAutomation: vi.fn(), engine: {} }));
+const engineMocks = vi.hoisted(() => ({
+  isMomentumSourceAllowed: vi.fn(() => true),
+  receiveMomentumCandidate: vi.fn(async () => ({ ok: true })),
+  receiveMomentumFrame: vi.fn(async () => ({ ok: true })),
+}));
+vi.mock("./services/engine", () => ({ startAutomation: vi.fn(), engine: engineMocks }));
 
 import app from "./boot";
 import { binanceRequestBudget } from "./services/binanceRequestBudget";
@@ -75,5 +80,27 @@ describe("dedicated internal Binance cooldown listener", () => {
       blockedUntil: bannedUntil,
       reason: "HTTP 418",
     });
+  });
+});
+
+describe("Rust MOMENTUM source gate", () => {
+  it("rejects both HTTP ingress routes when the active source is not MAINNET", async () => {
+    engineMocks.isMomentumSourceAllowed.mockReturnValue(false);
+    const bindings = { incoming: { socket: { remoteAddress: "127.0.0.1" } } } as never;
+    const init = {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{}",
+    };
+
+    const candidate = await app.request("/v1/momentum/candidate", init, bindings);
+    const frame = await app.request("/v1/momentum/frame", init, bindings);
+
+    expect(candidate.status).toBe(403);
+    expect(frame.status).toBe(403);
+    expect(await candidate.json()).toEqual({ ok: false, reason: "Rust MOMENTUM 仅支持 MAINNET" });
+    expect(await frame.json()).toEqual({ ok: false, reason: "Rust MOMENTUM 仅支持 MAINNET" });
+    expect(engineMocks.receiveMomentumCandidate).not.toHaveBeenCalled();
+    expect(engineMocks.receiveMomentumFrame).not.toHaveBeenCalled();
   });
 });

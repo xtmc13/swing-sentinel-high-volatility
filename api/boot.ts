@@ -68,6 +68,9 @@ app.post(
     if (!isLoopbackRemoteAddress(c.env?.incoming?.socket?.remoteAddress)) {
       return c.json({ ok: false, reason: "仅允许回环候选接收" }, 403);
     }
+    if (!engine.isMomentumSourceAllowed()) {
+      return c.json({ ok: false, reason: "Rust MOMENTUM 仅支持 MAINNET" }, 403);
+    }
     let body: unknown;
     try {
       body = await c.req.json();
@@ -85,14 +88,16 @@ app.post(
     if (!isLoopbackRemoteAddress(c.env?.incoming?.socket?.remoteAddress)) {
       return c.json({ ok: false, reason: "仅允许回环特征接收" }, 403);
     }
+    if (!engine.isMomentumSourceAllowed()) {
+      return c.json({ ok: false, reason: "Rust MOMENTUM 仅支持 MAINNET" }, 403);
+    }
     let body: unknown;
     try {
       body = await c.req.json();
     } catch {
       return c.json({ ok: false, reason: "特征 JSON 无效" }, 400);
     }
-    await engine.receiveMomentumFrame(body as MomentumFeatureFrame);
-    return c.json({ ok: true });
+    return c.json(await engine.receiveMomentumFrame(body as MomentumFeatureFrame));
   },
 );
 

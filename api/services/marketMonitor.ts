@@ -1,4 +1,4 @@
-import type { Candle, DataSource, MarketQuality } from "@contracts/trading";
+import type { AggregateTradeInput, Candle, CandleInterval, DataSource, MarketQuality } from "@contracts/trading";
 import {
   BinanceNetworkError,
   BinanceRequestError,
@@ -7,6 +7,11 @@ import {
   type MarketSnapshot,
 } from "./binance";
 import { BinanceCooldownError } from "./binanceRequestBudget";
+import {
+  CandleService,
+  type CandleHealth,
+  type CandleRestClient,
+} from "./candleService";
 
 type StreamCategory = "PUBLIC" | "MARKET";
 type StreamData = Record<string, unknown>;
@@ -35,8 +40,25 @@ export type WebSocketFactory = (url: string) => WebSocketLike;
 
 export interface MarketDataClient {
   readonly dataSource: DataSource;
+  readonly sourceGeneration: number;
   getMarketSnapshot(symbol: string): Promise<MarketSnapshot>;
   getCandles(symbol: string, interval: string, limit?: number): Promise<Candle[]>;
+  getCandlesRange?(
+    symbol: string,
+    interval: string,
+    startTime: number,
+    endTime: number,
+    limit?: number,
+  ): Promise<Candle[]>;
+}
+
+export interface MonitorCandleService {
+  start(symbols: string[], sourceGeneration: number): Promise<void>;
+  stop(): Promise<void>;
+  ingest(trade: AggregateTradeInput): Promise<void>;
+  handleReconnect(symbol: string): Promise<void>;
+  getHealth(symbol: string): CandleHealth;
+  getFormingCandle(symbol: string, interval: CandleInterval): Candle | null;
 }
 
 export interface OneMinuteRiskData {
@@ -61,6 +83,10 @@ export interface SymbolMonitorMetrics {
   lastMessageAt: number | null;
   averageLatencyMs: number | null;
   maxLatencyMs: number | null;
+  recoveryCount?: number;
+  recoveryState?: CandleHealth["state"] | null;
+  lastTradeAt?: number | null;
+  lastRecoveryAt?: number | null;
 }
 
 export interface MonitorMetrics {
@@ -78,6 +104,8 @@ export interface MonitorMetrics {
   lastMessageAt: number | null;
   averageLatencyMs: number | null;
   maxLatencyMs: number | null;
+  recoveryCount?: number;
+  lastTradeAt?: number | null;
 }
 
 export interface MonitorObservabilitySnapshot {
@@ -87,6 +115,7 @@ export interface MonitorObservabilitySnapshot {
 
 export interface MarketMonitorOptions {
   client?: MarketDataClient;
+  candleService?: MonitorCandleService;
   now?: () => number;
   webSocketFactory?: WebSocketFactory;
   maxStreamsPerConnection?: number;
@@ -101,11 +130,16 @@ interface SymbolState {
   connected: boolean;
   links: Record<StreamCategory, boolean>;
   transportReason: string | null;
+  candleError: string | null;
   stableSince: number | null;
   snapshot: MarketSnapshot | null;
   oneMinute: OneMinuteRiskData | null;
   reconnects: number;
   messages: number;
+  missedMessages: number | null;
+  lastAggregateTradeId: number | null;
+  lastTradeAt: number | null;
+  lastRecoveryAt: number | null;
   lastMessageAt: number | null;
   latencyTotalMs: number;
   latencySamples: number;
@@ -136,6 +170,7 @@ function latencyMetrics(state: SymbolState) {
 
 export class MarketMonitor {
   private readonly client: MarketDataClient;
+  private readonly candleService?: MonitorCandleService;
   private readonly now: () => number;
   private readonly webSocketFactory: WebSocketFactory;
   private readonly maxStreamsPerConnection: number;
@@ -144,6 +179,7 @@ export class MarketMonitor {
   private readonly bookStaleMs: number;
   private readonly candleStaleMs: number;
   private source: DataSource;
+  private runSourceGeneration = 0;
   private generation = 0;
   private running = false;
   private sourceHealthy = true;
@@ -161,6 +197,9 @@ export class MarketMonitor {
 
   constructor(options: MarketMonitorOptions = {}) {
     this.client = options.client ?? binance;
+    this.candleService = options.candleService ?? (this.client.getCandlesRange
+      ? new CandleService({ client: this.client as CandleRestClient, now: options.now ?? Date.now })
+      : undefined);
     this.source = this.client.dataSource;
     this.now = options.now ?? Date.now;
     this.webSocketFactory = options.webSocketFactory ?? ((url) => new WebSocket(url) as unknown as WebSocketLike);
@@ -175,7 +214,7 @@ export class MarketMonitor {
   }
 
   start(symbols: string[]) {
-    this.stop();
+    this.retire(false);
     this.states.clear();
     this.reconnects = 0;
     this.messages = 0;
@@ -186,6 +225,7 @@ export class MarketMonitor {
     this.latencySamples = 0;
     this.maxLatencyMs = null;
     this.source = this.client.dataSource;
+    this.runSourceGeneration = this.client.sourceGeneration;
     this.sourceHealthy = true;
     this.running = true;
     const generation = this.generation;
@@ -196,11 +236,16 @@ export class MarketMonitor {
         connected: false,
         links: { PUBLIC: false, MARKET: false },
         transportReason: "等待行情",
+        candleError: null,
         stableSince: null,
         snapshot: null,
         oneMinute: null,
         reconnects: 0,
         messages: 0,
+        missedMessages: null,
+        lastAggregateTradeId: null,
+        lastTradeAt: null,
+        lastRecoveryAt: null,
         lastMessageAt: null,
         latencyTotalMs: 0,
         latencySamples: 0,
@@ -208,6 +253,12 @@ export class MarketMonitor {
       });
     }
 
+    if (this.candleService) {
+      const lifecycle = uniqueSymbols.length > 0
+        ? this.candleService.start(uniqueSymbols, this.runSourceGeneration)
+        : this.candleService.stop();
+      void lifecycle.catch((error) => this.onCandleFailure(generation, null, error));
+    }
     const symbolsPerConnection = Math.max(1, Math.floor(this.maxStreamsPerConnection / 3));
     for (let offset = 0; offset < uniqueSymbols.length; offset += symbolsPerConnection) {
       const group = uniqueSymbols.slice(offset, offset + symbolsPerConnection);
@@ -220,6 +271,10 @@ export class MarketMonitor {
   }
 
   stop() {
+    this.retire(true);
+  }
+
+  private retire(stopCandles: boolean) {
     this.generation += 1;
     this.running = false;
     if (this.restTimer) clearInterval(this.restTimer);
@@ -236,6 +291,20 @@ export class MarketMonitor {
     for (const state of this.states.values()) {
       state.connected = false;
       state.links = { PUBLIC: false, MARKET: false };
+    }
+    if (stopCandles && this.candleService) {
+      const generation = this.generation;
+      void this.candleService.stop().catch((error) => this.onCandleFailure(generation, null, error));
+    }
+  }
+
+  private onCandleFailure(generation: number, symbol: string | null, error: unknown) {
+    if (this.generation !== generation) return;
+    const reason = error instanceof Error ? error.message : String(error);
+    for (const state of this.states.values()) {
+      if (symbol !== null && state.symbol !== symbol) continue;
+      state.candleError = reason;
+      state.stableSince = null;
     }
   }
 
@@ -259,7 +328,7 @@ export class MarketMonitor {
     const streams = symbols.flatMap((symbol) => {
       const lower = symbol.toLowerCase();
       return category === "MARKET"
-        ? [`${lower}@kline_1m`, `${lower}@markPrice@1s`]
+        ? [`${lower}@aggTrade`, `${lower}@markPrice@1s`]
         : [`${lower}@bookTicker`];
     });
     const url = `${STREAM_BASES[this.source][category]}/stream?streams=${streams.join("/")}`;
@@ -289,6 +358,14 @@ export class MarketMonitor {
         state.connected = state.links.PUBLIC && state.links.MARKET;
         state.transportReason = state.connected ? null : "WebSocket断开";
         if (isReconnect) state.reconnects += 1;
+        if (isReconnect && group.category === "MARKET" && this.candleService) {
+          state.lastRecoveryAt = this.now();
+          void this.candleService.handleReconnect(symbol).then(() => {
+            if (this.generation !== generation || this.states.get(symbol) !== state) return;
+            state.candleError = null;
+            this.refreshSymbol(state);
+          }).catch((error) => this.onCandleFailure(generation, symbol, error));
+        }
       }
     });
     socket.addEventListener("message", (event) => this.onMessage(group, socket, generation, event));
@@ -343,11 +420,21 @@ export class MarketMonitor {
     const state = this.states.get(symbol);
     if (!state || !group.symbols.includes(symbol) || typeof envelope.stream !== "string") return;
 
+    if (envelope.stream === `${symbol.toLowerCase()}@aggTrade`) {
+      if (group.category === "MARKET") this.onAggregateTrade(state, data, generation);
+      return;
+    }
+    const eventTime = Number(data.E ?? data.T);
+    this.recordMessage(state, eventTime);
+    if (envelope.stream.endsWith("@bookTicker")) this.onBook(state, data, eventTime);
+    else if (envelope.stream.endsWith("@markPrice@1s")) this.onMark(state, data, eventTime);
+  }
+
+  private recordMessage(state: SymbolState, eventTime: number) {
     this.messages += 1;
     state.messages += 1;
     state.lastMessageAt = this.now();
     this.lastMessageAt = state.lastMessageAt;
-    const eventTime = Number(data.E ?? data.T);
     const latency = this.now() - eventTime;
     if (Number.isFinite(latency) && latency >= 0) {
       state.latencyTotalMs += latency;
@@ -357,10 +444,68 @@ export class MarketMonitor {
       this.latencySamples += 1;
       this.maxLatencyMs = Math.max(this.maxLatencyMs ?? 0, latency);
     }
+  }
 
-    if (envelope.stream.endsWith("@bookTicker")) this.onBook(state, data, eventTime);
-    else if (envelope.stream.endsWith("@markPrice@1s")) this.onMark(state, data, eventTime);
-    else if (envelope.stream.endsWith("@kline_1m")) this.onOneMinute(state, data, eventTime);
+  private onAggregateTrade(state: SymbolState, data: StreamData, generation: number) {
+    const aggregateTradeId = Number(data.a);
+    const tradeTime = Number(data.T);
+    const eventTime = Number(data.E);
+    const price = Number(data.p);
+    const quantity = Number(data.q);
+    if (data.e !== "aggTrade"
+      || !Number.isSafeInteger(aggregateTradeId) || aggregateTradeId < 0
+      || !Number.isSafeInteger(tradeTime) || tradeTime < 0
+      || !Number.isSafeInteger(eventTime) || eventTime < 0
+      || !Number.isFinite(price) || price <= 0
+      || !Number.isFinite(quantity) || quantity <= 0) {
+      this.malformedMessages += 1;
+      return;
+    }
+
+    this.recordMessage(state, eventTime);
+    if (state.lastAggregateTradeId === null) {
+      state.missedMessages = 0;
+    } else if (aggregateTradeId > state.lastAggregateTradeId) {
+      state.missedMessages = (state.missedMessages ?? 0) + aggregateTradeId - state.lastAggregateTradeId - 1;
+    }
+    state.lastAggregateTradeId = Math.max(state.lastAggregateTradeId ?? aggregateTradeId, aggregateTradeId);
+    state.lastTradeAt = tradeTime;
+    const trade: AggregateTradeInput = {
+      source: this.source,
+      sourceGeneration: this.runSourceGeneration,
+      symbol: state.symbol,
+      aggregateTradeId,
+      tradeTime,
+      eventTime,
+      price,
+      quantity,
+    };
+    if (!this.candleService) return;
+    const ingestion = this.candleService.ingest(trade);
+    this.refreshFormingCandle(state, tradeTime);
+    void ingestion.then(() => {
+      if (this.generation !== generation || this.states.get(state.symbol) !== state) return;
+      this.refreshFormingCandle(state, tradeTime);
+    }).catch((error) => this.onCandleFailure(generation, state.symbol, error));
+  }
+
+  private refreshFormingCandle(state: SymbolState, tradeTime: number) {
+    try {
+      const candle = this.candleService?.getFormingCandle(state.symbol, "1m");
+      if (candle) {
+        state.oneMinute = {
+          candle,
+          eventTime: tradeTime,
+          closed: false,
+          usage: "RISK_ONLY",
+          formalSignalEligible: false,
+        };
+        state.candleError = null;
+      }
+      this.refreshSymbol(state);
+    } catch {
+      return;
+    }
   }
 
   private onBook(state: SymbolState, data: StreamData, eventTime: number) {
@@ -400,28 +545,14 @@ export class MarketMonitor {
     this.refreshSymbol(state);
   }
 
-  private onOneMinute(state: SymbolState, data: StreamData, eventTime: number) {
-    const candle = data.k;
-    if (!isStreamData(candle) || candle.i !== "1m") return;
-    state.oneMinute = {
-      candle: {
-        time: Number(candle.t) / 1000,
-        closeTime: Number(candle.T),
-        open: Number(candle.o),
-        high: Number(candle.h),
-        low: Number(candle.l),
-        close: Number(candle.c),
-        volume: Number(candle.v),
-      },
-      eventTime,
-      closed: candle.x === true,
-      usage: "RISK_ONLY",
-      formalSignalEligible: false,
-    };
-    this.refreshSymbol(state);
-  }
-
   private readSymbol(state: SymbolState) {
+    let candleHealth: CandleHealth | null = null;
+    let healthError: string | null = null;
+    try {
+      candleHealth = this.candleService?.getHealth(state.symbol) ?? null;
+    } catch (error) {
+      healthError = error instanceof Error ? error.message : String(error);
+    }
     const snapshot = state.snapshot ? createMarketSnapshot({
       source: this.source,
       symbol: state.symbol,
@@ -433,10 +564,15 @@ export class MarketMonitor {
       candleTime: state.oneMinute?.eventTime,
     }, this.now(), this.bookStaleMs, this.candleStaleMs, true) : null;
     const base = snapshot?.quality ?? invalidQuality(state.oneMinute ? "等待行情" : "缺少1M数据");
-    const quality = state.transportReason
-      ? { ...base, valid: false, reasons: [...new Set([state.transportReason, ...base.reasons])] }
+    const recoveryReason = candleHealth && candleHealth.state !== "LIVE_STREAMING"
+      ? candleHealth.errorReason ?? "K线恢复中"
+      : null;
+    const reasons = [state.transportReason, state.candleError, healthError, recoveryReason]
+      .filter((reason): reason is string => Boolean(reason));
+    const quality = reasons.length > 0
+      ? { ...base, valid: false, reasons: [...new Set([...reasons, ...base.reasons])] }
       : base;
-    return { snapshot, quality };
+    return { snapshot, quality, candleHealth };
   }
 
   private refreshSymbol(state: SymbolState) {
@@ -464,28 +600,12 @@ export class MarketMonitor {
         && this.source === source
         && this.states.get(symbol) === state;
       try {
-        const oneMinuteAge = state.oneMinute ? this.now() - state.oneMinute.eventTime : null;
-        const needsOneMinute = oneMinuteAge === null || !Number.isFinite(oneMinuteAge) || oneMinuteAge > this.candleStaleMs;
-        const [snapshot, candles] = await Promise.all([
-          this.client.getMarketSnapshot(symbol),
-          needsOneMinute ? this.client.getCandles(symbol, "1m", 1) : Promise.resolve(null),
-        ]);
+        const snapshot = await this.client.getMarketSnapshot(symbol);
         if (!isCurrent()) return;
         if (snapshot.source !== source) {
           state.transportReason = "数据源切换";
           state.stableSince = null;
           return;
-        }
-        if (candles) {
-          const latest = candles.at(-1);
-          if (!latest) throw new SyntaxError("Empty 1M recovery response");
-          state.oneMinute = {
-            candle: latest,
-            eventTime: latest.time * 1000,
-            closed: latest.closeTime <= this.now(),
-            usage: "RISK_ONLY",
-            formalSignalEligible: false,
-          };
         }
         state.snapshot = snapshot;
         state.transportReason = null;
@@ -513,6 +633,21 @@ export class MarketMonitor {
   }
 
   private aggregateMetrics(degradedSymbols: number): MonitorMetrics {
+    let missedMessages: number | null = null;
+    let recoveryCount = 0;
+    let lastTradeAt: number | null = null;
+    for (const state of this.states.values()) {
+      if (state.missedMessages !== null) missedMessages = (missedMessages ?? 0) + state.missedMessages;
+      let health: CandleHealth | null = null;
+      try {
+        health = this.candleService?.getHealth(state.symbol) ?? null;
+      } catch {
+        health = null;
+      }
+      recoveryCount += health?.recoveryCount ?? 0;
+      const tradeTime = health?.lastTradeTime ?? state.lastTradeAt;
+      if (tradeTime !== null) lastTradeAt = Math.max(lastTradeAt ?? tradeTime, tradeTime);
+    }
     return {
       running: this.running,
       source: this.source,
@@ -522,16 +657,23 @@ export class MarketMonitor {
       reconnects: this.reconnects,
       messages: this.messages,
       malformedMessages: this.malformedMessages,
-      missedMessages: null,
+      missedMessages,
       rateLimits: this.rateLimits,
       degradedSymbols,
       lastMessageAt: this.lastMessageAt,
       averageLatencyMs: this.latencySamples > 0 ? this.latencyTotalMs / this.latencySamples : null,
       maxLatencyMs: this.maxLatencyMs,
+      recoveryCount,
+      lastTradeAt,
     };
   }
 
-  private symbolMetrics(state: SymbolState, snapshot: MarketSnapshot | null, quality: MarketQuality): SymbolMonitorMetrics {
+  private symbolMetrics(
+    state: SymbolState,
+    snapshot: MarketSnapshot | null,
+    quality: MarketQuality,
+    candleHealth: CandleHealth | null,
+  ): SymbolMonitorMetrics {
     return {
       symbol: state.symbol,
       connected: state.connected,
@@ -542,7 +684,11 @@ export class MarketMonitor {
       oneMinute: state.oneMinute,
       reconnects: state.reconnects,
       messages: state.messages,
-      missedMessages: null,
+      missedMessages: state.missedMessages,
+      recoveryCount: candleHealth?.recoveryCount ?? 0,
+      recoveryState: candleHealth?.state ?? null,
+      lastTradeAt: candleHealth?.lastTradeTime ?? state.lastTradeAt,
+      lastRecoveryAt: state.lastRecoveryAt,
       ...latencyMetrics(state),
     };
   }
@@ -559,9 +705,9 @@ export class MarketMonitor {
     let degradedSymbols = 0;
     const symbols: Record<string, SymbolMonitorMetrics> = {};
     for (const state of this.states.values()) {
-      const { snapshot, quality } = this.readSymbol(state);
+      const { snapshot, quality, candleHealth } = this.readSymbol(state);
       if (!quality.valid) degradedSymbols += 1;
-      symbols[state.symbol] = this.symbolMetrics(state, snapshot, quality);
+      symbols[state.symbol] = this.symbolMetrics(state, snapshot, quality, candleHealth);
     }
     return {
       metrics: this.aggregateMetrics(degradedSymbols),
@@ -573,6 +719,7 @@ export class MarketMonitor {
     const state = this.states.get(symbol.toUpperCase());
     if (!state) return undefined;
     const quality = this.refreshSymbol(state);
-    return this.symbolMetrics(state, state.snapshot, quality);
+    const { candleHealth } = this.readSymbol(state);
+    return this.symbolMetrics(state, state.snapshot, quality, candleHealth);
   }
 }

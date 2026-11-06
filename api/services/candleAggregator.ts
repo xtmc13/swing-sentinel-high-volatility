@@ -82,11 +82,13 @@ export class CandleAggregator {
     Map<number, AggregateTradeInput>
   >();
   private readonly tradeWatermarks = new Map<string, number>();
+  private readonly source: DataSource;
+  private readonly sourceGeneration: number;
 
-  constructor(
-    private readonly source: DataSource,
-    private readonly sourceGeneration: number
-  ) {}
+  constructor(source: DataSource, sourceGeneration: number) {
+    this.source = source;
+    this.sourceGeneration = sourceGeneration;
+  }
 
   apply(trade: AggregateTradeInput): CandleUpdate[] {
     this.validateTrade(trade);

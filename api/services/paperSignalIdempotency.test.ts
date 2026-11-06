@@ -81,4 +81,52 @@ describe("paper signal durability", () => {
     expect(market.getMarketSnapshot).not.toHaveBeenCalled();
     expect(market.getMarkets).not.toHaveBeenCalled();
   });
+
+  it("uses only local candles for PAPER portfolio correlation prefetch", async () => {
+    const openRow = { id: "existing", symbol: "ETHUSDT" };
+    const db = {
+      select: () => ({
+        from: () => ({
+          where: () => Promise.resolve([openRow]),
+        }),
+      }),
+      transaction: async () => ({ ok: false, reason: "相关性预取完成" }),
+    };
+    const restGetCandles = vi.fn(async () => []);
+    const localGetCandles = vi.fn(async () => []);
+    const market = {
+      sourceGeneration: 1,
+      getMarketSnapshot: vi.fn(async (symbol: string) => ({
+        source: "MAINNET" as const,
+        symbol,
+        bid: 99.99,
+        ask: 100.01,
+        mid: 100,
+        markPrice: 100,
+        spreadBps: 2,
+        bookTime: 1,
+        markTime: 1,
+        observedAt: 1,
+        quality: { valid: true, reasons: [], bookAgeMs: 0, markAgeMs: 0, candleAgeMs: null },
+      })),
+      getSymbolMeta: vi.fn(async (symbol: string) => ({ symbol, tickSize: 0.01, stepSize: 0.001, minQty: 0.001, minNotional: 5 })),
+      getMarkets: vi.fn(async () => [{
+        symbol: "BTCUSDT", baseAsset: "BTC", price: 100, markPrice: 100, change24h: 0,
+        quoteVolume: 1_000_000, spreadBps: 2, fundingRate: 0, high24h: 101, low24h: 99,
+        maxLeverage: 20, liquidityScore: 100, eligible: true, filterReason: "",
+      }]),
+      getCandles: restGetCandles,
+    };
+    const service = createPaperService({
+      getDb: () => db as never,
+      market: market as never,
+      candles: { getCandles: localGetCandles } as never,
+      now: () => 2,
+    });
+
+    await expect(service.openPaperPosition({ ...signal(), strategyType: "SWING" }))
+      .resolves.toMatchObject({ ok: false, reason: "相关性预取完成" });
+    expect(localGetCandles).toHaveBeenCalledTimes(2);
+    expect(restGetCandles).not.toHaveBeenCalled();
+  });
 });

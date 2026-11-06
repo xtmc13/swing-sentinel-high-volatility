@@ -75,17 +75,19 @@ class FakeMarket {
     }));
   }
 
-  async getCandles(symbol: string, _interval: string, limit = 61): Promise<Candle[]> {
-    return Array.from({ length: limit }, (_, index) => ({
+  readonly localCandles = {
+    getCandles: async (symbol: string, _interval: string, limit = 61): Promise<Candle[]> => Array.from({ length: limit }, (_, index) => ({
       time: (NOW - (limit - index) * 900_000) / 1000,
       closeTime: NOW - (limit - index) * 900_000,
       open: 100 + index * 0.1,
       high: 100.1 + index * 0.1,
       low: 99.9 + index * 0.1,
-      close: 100 + index * 0.1 + (index % 3) * 0.01,
+      close: 100 + index * 0.1 + (index % 3) * 0.01 + (symbol === "ETHUSDT" ? 0.02 : 0),
       volume: 1000,
-    }));
-  }
+    })),
+  };
+
+  readonly getCandles = async (): Promise<Candle[]> => { throw new Error("K-line REST is forbidden"); };
 
   async getFundingRates(symbol: string, startTime: number, endTime: number) {
     return this.fundingRates.filter((event) => event.symbol === symbol && event.fundingTime >= startTime && event.fundingTime <= endTime);
@@ -100,7 +102,7 @@ function independentDb() {
 }
 
 function service(db: ReturnType<typeof independentDb>, market: FakeMarket) {
-  return paper.createPaperService({ getDb: () => db, market, now: () => NOW });
+  return paper.createPaperService({ getDb: () => db, market, candles: market.localCandles, now: () => NOW });
 }
 
 function opportunity(symbol: string): Opportunity {

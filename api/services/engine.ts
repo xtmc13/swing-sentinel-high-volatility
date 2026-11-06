@@ -7,8 +7,11 @@ import type {
   PositionView,
   TradingSettings,
   VolatilityState,
+  CandleUpdate,
 } from "@contracts/trading";
 import { binance } from "./binance";
+import { candleService, type CandleProvider } from "./candleProvider";
+import type { CandleService } from "./candleService";
 import { analyzeMarket } from "./opportunity";
 import {
   createExecutionCoordinator,
@@ -95,6 +98,7 @@ type OpenResult = import("./executionCoordinator").OpenExecutionResult;
 export interface TradingEngineDependencies {
   now: () => number;
   market: EngineMarketClient;
+  candles: CandleProvider;
   monitor: EngineMonitor;
   getSettings: typeof getSettings;
   getOpenPositions: () => Promise<PositionView[]>;
@@ -129,6 +133,19 @@ function disconnectedQuality(reason: string): MarketQuality {
   return { valid: false, reasons: [reason], bookAgeMs: null, markAgeMs: null, candleAgeMs: null };
 }
 
+export class ManualScanNotReadyError extends Error {
+  readonly ready = false;
+  readonly state: ReturnType<CandleProvider["getHealth"]>["state"];
+  readonly reasons: string[];
+
+  constructor(state: ReturnType<CandleProvider["getHealth"]>["state"], reasons: string[]) {
+    super(`本地K线未就绪（${state}）：${reasons.join("；")}`);
+    this.name = "ManualScanNotReadyError";
+    this.state = state;
+    this.reasons = reasons;
+  }
+}
+
 export class TradingEngine {
   markets: Market[] = [];
   opportunities: Opportunity[] = [];
@@ -140,12 +157,12 @@ export class TradingEngine {
   private ticking = false;
   private riskChecking = false;
   private lastSnapshot = 0;
-  private lastFormalScan = 0;
   private lastRiskCheck = 0;
+  private readonly swingCloseInFlight = new Set<string>();
+  private readonly processedSwingCloses = new Set<string>();
   private lastPositionCheck = 0;
   private generation = 0;
   private monitorKey = "";
-  private monitoredOpenPositions: PositionView[] = [];
   private marketSource: "MAINNET" | "TESTNET";
   private marketGeneration: number;
   private states = new Map<string, VolatilityState>();
@@ -163,6 +180,7 @@ export class TradingEngine {
   constructor(dependencies: Partial<TradingEngineDependencies> = {}) {
     const now = dependencies.now ?? Date.now;
     const market = dependencies.market ?? binance;
+    const candles = dependencies.candles ?? candleService;
     const hasPaperOverrides = Boolean(
       dependencies.openPaperPosition || dependencies.manageOpenPositions
       || dependencies.getAccountSnapshot || dependencies.getOpenPositions,
@@ -170,6 +188,7 @@ export class TradingEngine {
     const coordinator = dependencies.executionCoordinator ?? (hasPaperOverrides
       ? createExecutionCoordinator({
           market,
+          candles,
           getSettings: dependencies.getSettings,
           paper: {
             ...paperExecutionAdapter,
@@ -184,7 +203,12 @@ export class TradingEngine {
     this.deps = {
       now,
       market,
-      monitor: dependencies.monitor ?? new MarketMonitor({ client: market, now }),
+      candles,
+      monitor: dependencies.monitor ?? new MarketMonitor({
+        client: market,
+        now,
+        candleService: candles as CandleService,
+      }),
       getSettings: dependencies.getSettings ?? getSettings,
       getOpenPositions: () => coordinator.positions(),
       getAccountSnapshot: () => coordinator.account(),
@@ -206,6 +230,7 @@ export class TradingEngine {
     };
     this.marketSource = this.deps.market.dataSource;
     this.marketGeneration = this.deps.market.sourceGeneration;
+    this.deps.candles.onClosed((update) => this.receiveClosedCandle(update));
   }
 
   private candidates(settings: TradingSettings) {
@@ -234,7 +259,6 @@ export class TradingEngine {
       sourceChanged = true;
     }
     const openPositions = await this.deps.getOpenPositions();
-    this.monitoredOpenPositions = openPositions;
     const symbols = [...new Set([
       ...scanSymbols,
       ...openPositions.map((position) => position.symbol.toUpperCase()),
@@ -443,10 +467,10 @@ export class TradingEngine {
       return { ok: false, reason: "动量风险状态不可用或数据源已切换" };
     }
     const [candles4h, candles1h, candles15m, candles1m] = await Promise.all([
-      this.deps.market.getCandles(candidate.symbol, "4h", 220),
-      this.deps.market.getCandles(candidate.symbol, "1h", 220),
-      this.deps.market.getCandles(candidate.symbol, "15m", 220),
-      this.deps.market.getCandles(candidate.symbol, "1m", 122),
+      this.deps.candles.getCandles(candidate.symbol, "4h", 220),
+      this.deps.candles.getCandles(candidate.symbol, "1h", 220),
+      this.deps.candles.getCandles(candidate.symbol, "15m", 220),
+      this.deps.candles.getCandles(candidate.symbol, "1m", 122),
     ]);
     if (sourceGeneration !== this.marketGeneration) return { ok: false, reason: "动量数据源代际陈旧" };
     const evaluation = evaluateMomentumCandidate({
@@ -484,16 +508,104 @@ export class TradingEngine {
     return opened.ok ? evaluation : { ok: false, reason: opened.reason };
   }
 
+  private async receiveClosedCandle(update: CandleUpdate): Promise<void> {
+    if (update.interval !== "5m" || !update.closed || update.candle.closeTime > this.deps.now()) return;
+    let health: ReturnType<CandleProvider["getHealth"]>;
+    try {
+      health = this.deps.candles.getHealth(update.symbol);
+    } catch {
+      return;
+    }
+    if (health.state !== "LIVE_STREAMING" || health.sourceGeneration !== this.marketGeneration) return;
+    const closeKey = `${health.sourceGeneration}:${update.symbol}:${update.candle.closeTime}`;
+    if (this.swingCloseInFlight.has(closeKey) || this.processedSwingCloses.has(closeKey)) return;
+    this.swingCloseInFlight.add(closeKey);
+    try {
+      const settings = await this.deps.getSettings();
+      if (settings.strategyMode === "MOMENTUM") return;
+      const item = this.candidates(settings).find((candidate) => candidate.symbol === update.symbol);
+      if (!item) return;
+      await this.reevaluateRisk([update.symbol]);
+      const current = this.states.get(update.symbol);
+      if (!current || health.sourceGeneration !== this.marketGeneration) return;
+      const generation = this.generation;
+      const analyzed = await this.deps.analyzeMarket(item, settings, {
+        now: this.deps.now(),
+        stateVersion: current.version,
+        sourceGeneration: this.marketGeneration,
+      }, this.deps.candles);
+      if (generation !== this.generation || analyzed.signalCloseTime !== update.candle.closeTime) return;
+
+      this.processedSwingCloses.add(closeKey);
+      if (this.processedSwingCloses.size > 2_000) {
+        this.processedSwingCloses.delete(this.processedSwingCloses.values().next().value!);
+      }
+      const diagnosticOnly = current.mode === "EXTREME" || !this.symbolQuality(update.symbol).valid;
+      const opportunity = diagnosticOnly ? {
+        ...analyzed,
+        status: "BLOCKED" as const,
+        reasons: [...analyzed.reasons, "风险状态或行情质量不合格，仅供衰竭诊断"],
+      } : analyzed;
+      this.opportunities = [
+        ...this.opportunities.filter((candidate) => candidate.symbol !== update.symbol || candidate.strategyType !== "SWING"),
+        opportunity,
+      ];
+      if (!settings.autoTrade || opportunity.status !== "READY") return;
+      if (!this.canUseSignal(opportunity)) {
+        this.discardOpportunities(update.symbol);
+        return;
+      }
+      const openRows = await this.deps.getOpenPositions();
+      if (openRows.length >= settings.maxPositions
+        || openRows.some((position) => position.symbol === update.symbol)) return;
+      if (!this.canUseSignal(opportunity)) {
+        this.discardOpportunities(update.symbol);
+        return;
+      }
+      let result: OpenResult;
+      try {
+        result = await this.deps.openPaperPosition(opportunity, () => this.canUseSignal(opportunity));
+      } catch (error) {
+        log.error("symbol execution failed", { symbol: update.symbol, error: String(error) });
+        await this.report(
+          "ERROR",
+          "单币执行失败",
+          error instanceof Error ? error.message : String(error),
+          update.symbol,
+        );
+        return;
+      }
+      if (!result.ok && !result.reason.includes("已有持仓")) {
+        await this.report("WARN", "风险拒绝", result.reason, update.symbol);
+      }
+    } catch (error) {
+      log.error("closed-candle analysis failed", { symbol: update.symbol, error: String(error) });
+      await this.report(
+        "ERROR",
+        "单币扫描失败",
+        error instanceof Error ? error.message : String(error),
+        update.symbol,
+      );
+    } finally {
+      this.swingCloseInFlight.delete(closeKey);
+    }
+  }
+
   async scan(manual = false) {
     if (this.scanning) return this.opportunities;
     this.scanning = true;
     this.discardOpportunities();
-    this.lastFormalScan = this.deps.now();
     try {
       const settings = await this.deps.getSettings();
       await this.refreshMarkets();
       const candidates = this.candidates(settings);
       const symbols = candidates.map((item) => item.symbol);
+      const notReady = symbols.map((symbol) => this.deps.candles.getHealth(symbol))
+        .filter((health) => health.state !== "LIVE_STREAMING" || health.sourceGeneration !== this.marketGeneration);
+      if (notReady.length > 0) {
+        throw new ManualScanNotReadyError(notReady[0].state, notReady.map((health) =>
+          `${health.symbol}: ${health.state}${health.errorReason ? `（${health.errorReason}）` : ""}`));
+      }
       if (this.lastRiskCheck !== this.deps.now() || symbols.some((symbol) => !this.states.has(symbol))) {
         await this.reevaluateRisk(symbols);
       }
@@ -508,7 +620,7 @@ export class TradingEngine {
           now: this.deps.now(),
           stateVersion: current.version,
           sourceGeneration: this.marketGeneration,
-        });
+        }, this.deps.candles);
       });
       if (generation !== this.generation) return this.opportunities;
 
@@ -539,43 +651,8 @@ export class TradingEngine {
         Number(b.status === "READY") - Number(a.status === "READY") || b.score - a.score);
       this.lastScanAt = new Date(this.deps.now()).toISOString();
 
-      if (settings.autoTrade) {
-        let useMonitoredPositions = true;
-        for (const item of this.opportunities.filter((candidate) => candidate.status === "READY")) {
-          if (generation !== this.generation || !this.canUseSignal(item)) {
-            this.discardOpportunities(item.symbol);
-            continue;
-          }
-          try {
-            const openRows = useMonitoredPositions
-              ? this.monitoredOpenPositions
-              : await this.deps.getOpenPositions();
-            useMonitoredPositions = false;
-            if (generation !== this.generation || !this.canUseSignal(item)) {
-              this.discardOpportunities(item.symbol);
-              continue;
-            }
-            if (openRows.length >= settings.maxPositions) break;
-            const result = await this.deps.openPaperPosition(
-              item,
-              () => this.canUseSignal(item),
-            );
-            if (!result.ok && !result.reason.includes("已有持仓")) {
-              await this.report("WARN", "风险拒绝", result.reason, item.symbol);
-            }
-          } catch (error) {
-            log.error("symbol execution failed", { symbol: item.symbol, error: String(error) });
-            await this.report(
-              "ERROR",
-              "单币执行失败",
-              error instanceof Error ? error.message : String(error),
-              item.symbol,
-            );
-          }
-        }
-      }
       if (manual) {
-        await this.report("INFO", "扫描", `完成 ${candidates.length} 个高流动性合约扫描，${this.opportunities.filter((item) => item.status === "READY").length} 个可执行机会`);
+        await this.report("INFO", "扫描", `完成 ${candidates.length} 个高流动性合约本地扫描，${this.opportunities.filter((item) => item.status === "READY").length} 个可执行机会`);
       }
       return this.opportunities;
     } catch (error) {
@@ -612,16 +689,6 @@ export class TradingEngine {
         }
       }
 
-      if (!this.scanning && this.deps.now() - this.lastFormalScan >= settings.normalScanIntervalSeconds * 1000) {
-        if (this.sourceHealthy()) {
-          await this.scan();
-        } else {
-          this.lastFormalScan = this.deps.now();
-          this.discardOpportunities();
-          await this.reevaluateRisk();
-        }
-      }
-
       if (this.deps.now() - this.lastSnapshot >= 300_000) {
         const snapshot = await this.deps.getAccountSnapshot();
         if (snapshot.valuationValid) await this.deps.saveEquitySnapshot(snapshot);
@@ -651,8 +718,8 @@ export class TradingEngine {
     let atr = this.atrBaselines.get(symbol);
     if (!atr || now - atr.loadedAt >= 300_000) {
       const [baseline, oneMinute] = await Promise.all([
-        this.deps.market.getBaselineCandles(symbol, "5m", settings.atrBaselineDays),
-        this.deps.market.getCandles(symbol, "1m", 122),
+        this.deps.candles.getCandles(symbol, "5m", Math.ceil(settings.atrBaselineDays * 288)),
+        this.deps.candles.getCandles(symbol, "1m", 122),
       ]);
       if (sourceGeneration !== this.marketGeneration) throw new Error("数据源已切换，丢弃旧风险基线");
       const series = atrSeries(closedCandles(baseline, now));

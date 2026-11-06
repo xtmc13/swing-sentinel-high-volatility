@@ -4,6 +4,7 @@ import { liveIntents, livePositions, tradingSettings } from "@db/schema";
 import type { Opportunity } from "@contracts/trading";
 import { getSettings as readSettings, settingsFromRow } from "../queries/trading";
 import { binance } from "../services/binance";
+import { candleService, type CandleReader } from "../services/candleProvider";
 import { alignedCorrelation } from "../services/risk";
 import { log } from "../lib/logger";
 import {
@@ -81,6 +82,7 @@ export interface ProductionServicesOptions {
   accountingStore?: LiveAccountingStore;
   dailyRisk?: LiveDailyRisk;
   market?: Pick<typeof binance, "getCandles">;
+  candles?: CandleReader;
   socketFactory?: (url: string) => UserDataSocket;
   now?: () => number;
   reconciliationIntervalMs?: number;
@@ -691,7 +693,7 @@ export function createBinanceProductionLiveServices(options: ProductionServicesO
       const reasons = results.flatMap((result, index) => result.ok
         ? modeMatches[index] ? [] : ["账户模式与启动批准 fingerprint 不一致"]
         : result.reasons);
-      const market = options.market ?? binance;
+      const candles = options.candles ?? candleService;
       const entries = await Promise.all(results.map(async (result, index) => {
         const symbol = symbols[index];
         if (!result.ok) return null;
@@ -699,9 +701,9 @@ export function createBinanceProductionLiveServices(options: ProductionServicesO
           && position.symbol !== symbol);
         const correlations: Record<string, number | null> = {};
         if (active.length > 0) {
-          const candidateCandles = await market.getCandles(symbol, "15m", settings.correlationWindow + 2);
+          const candidateCandles = await candles.getCandles(symbol, "15m", settings.correlationWindow + 2);
           await Promise.all(active.map(async (position) => {
-            const otherCandles = await market.getCandles(position.symbol, "15m", settings.correlationWindow + 2);
+            const otherCandles = await candles.getCandles(position.symbol, "15m", settings.correlationWindow + 2);
             correlations[position.symbol] = alignedCorrelation(
               candidateCandles, otherCandles, checkedAt, settings.correlationWindow,
             );

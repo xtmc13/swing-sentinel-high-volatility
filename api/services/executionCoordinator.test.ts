@@ -187,7 +187,10 @@ function setup(options: {
     market: {
       dataSource: options.source ?? "MAINNET",
       get sourceGeneration() { return options.generation?.() ?? 0; },
-      getCandles: async (_symbol, interval) => {
+      getCandles: vi.fn(async () => { throw new Error("K-line REST is forbidden"); }),
+    },
+    candles: {
+      getCandles: async (_symbol: string, interval: string) => {
         if (options.candleError) throw new Error("K线读取失败");
         const intervalMs = interval === "15m" ? 900_000 : interval === "1h" ? 3_600_000 : 14_400_000;
         const now = options.now?.() ?? 1_800_000_001_000;
@@ -609,6 +612,9 @@ describe("ExecutionCoordinator", () => {
       market: {
         dataSource: "MAINNET",
         sourceGeneration: 0,
+        getCandles: vi.fn(async () => { throw new Error("K-line REST is forbidden"); }),
+      },
+      candles: {
         getCandles: async () => Array.from({ length: 80 }, (_, index) => {
           const time = 1_800_000_001_000 - (80 - index) * 900_000;
           return { time: time / 1000, closeTime: time + 899_999, open: 100, high: 100.5, low: 99.5, close: 100, volume: 100 };

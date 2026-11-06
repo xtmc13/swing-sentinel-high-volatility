@@ -1,6 +1,10 @@
-import { describe, expect, it } from "vitest";
-import { DEFAULT_SETTINGS, type Candle, type Market } from "@contracts/trading";
+import { describe, expect, it, vi } from "vitest";
+import { DEFAULT_SETTINGS, type Candle, type CandleInterval, type Market } from "@contracts/trading";
 import { analyzeClosedCandles } from "./strategy";
+import { analyzeMarket } from "./opportunity";
+
+const restGetCandles = vi.hoisted(() => vi.fn(async () => { throw new Error("K-line REST is forbidden"); }));
+vi.mock("./binance", () => ({ binance: { getCandles: restGetCandles } }));
 
 const NOW = 1_800_000_000_000;
 
@@ -103,5 +107,25 @@ describe("已收盘 K 线正式信号", () => {
     expect(result.status).toBe("READY");
     expect(result.signalCloseTime).toBe(closedResult.signalCloseTime);
     expect(result.entry).toBe(closedResult.entry);
+  });
+
+  it("analyzeMarket 只读取注入的本地 CandleService 并保持 SWING 信号元数据", async () => {
+    const fixtures = input();
+    const provider = {
+      getCandles: vi.fn(async (_symbol: string, interval: CandleInterval, limit: number) => {
+        const candles = interval === "4h" ? fixtures.candles4h
+          : interval === "1h" ? fixtures.candles1h
+            : interval === "15m" ? fixtures.candles15m : fixtures.candles5m;
+        return candles.slice(-limit);
+      }),
+    };
+
+    const result = await analyzeMarket(fixtures.market, fixtures.settings, {
+      now: fixtures.now, stateVersion: 7, sourceGeneration: 3,
+    }, provider);
+
+    expect(result).toMatchObject({ status: "READY", signalCloseTime: NOW - 300_000, stateVersion: 7, sourceGeneration: 3 });
+    expect(provider.getCandles.mock.calls.map((call) => call[1])).toEqual(["4h", "1h", "15m", "5m"]);
+    expect(restGetCandles).not.toHaveBeenCalled();
   });
 });

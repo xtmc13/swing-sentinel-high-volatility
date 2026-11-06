@@ -1,5 +1,6 @@
 import { eq } from "drizzle-orm";
 import { binance } from "./binance";
+import { candleService, type CandleReader } from "./candleProvider";
 import {
   DEFAULT_LIVE_CONTROLS,
   type AccountSnapshot,
@@ -115,6 +116,7 @@ export interface ExecutionCoordinatorDependencies {
     readonly sourceGeneration?: number;
     getCandles?: (symbol: string, interval: string, limit?: number) => Promise<Candle[]>;
   };
+  candles?: CandleReader;
   evaluateExhaustion?: typeof evaluateMomentumExhaustion;
   recordEvent?: (
     level: "INFO" | "WARN" | "ERROR" | "SUCCESS",
@@ -404,7 +406,8 @@ export class ExecutionCoordinator {
 
   async manageMomentumProtection(): Promise<void> {
     const market = this.dependencies.market;
-    if (!market?.getCandles) return;
+    const candles = this.dependencies.candles ?? candleService;
+    if (!market) return;
     const settings = await this.settings();
     const adapter = await this.adapter(settings);
     const openPositions = await adapter.positions();
@@ -431,9 +434,9 @@ export class ExecutionCoordinator {
         const now = this.now();
         const generation = market.sourceGeneration ?? 0;
         const [candles15m, candles1h, candles4h] = await Promise.all([
-          market.getCandles(position.symbol, "15m", 220),
-          market.getCandles(position.symbol, "1h", 220),
-          market.getCandles(position.symbol, "4h", 220),
+          candles.getCandles(position.symbol, "15m", 220),
+          candles.getCandles(position.symbol, "1h", 220),
+          candles.getCandles(position.symbol, "4h", 220),
         ]);
         if (generation !== (market.sourceGeneration ?? 0)) continue;
         const assessment = evaluate({ side: position.side, candles15m, candles1h, candles4h, now });
@@ -724,6 +727,7 @@ export function createExecutionCoordinator(dependencies: ExecutionCoordinatorDep
 
 export const executionCoordinator = createExecutionCoordinator({
   market: binance,
+  candles: candleService,
   getLiveAdapter: (humanApproved) => productionLiveRuntime.getLiveAdapter(humanApproved),
   runLivePreflight: (humanApproved) => productionLiveRuntime.runLivePreflight(humanApproved),
   stopLive: () => productionLiveRuntime.stop(),

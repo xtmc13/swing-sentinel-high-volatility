@@ -18,6 +18,7 @@ import {
   settingsFromRow,
 } from "../queries/trading";
 import { binance, createMarketSnapshot, type MarketSnapshot } from "./binance";
+import { candleService, type CandleReader } from "./candleProvider";
 import { applyAdverseSlippage, approveAndPriceEntry, type EntryRiskPosition } from "./execution";
 import { alignedCorrelation, managePositionPrice } from "./risk";
 import { log } from "../lib/logger";
@@ -194,6 +195,7 @@ export interface PaperMarket {
 export interface PaperServiceDependencies {
   getDb?: typeof getDb;
   market?: PaperMarket;
+  candles?: CandleReader;
   now?: () => number;
   beforeCloseUpdate?: (positionId: string) => Promise<void>;
   beforeVolatilityStateLock?: (symbol: string) => Promise<void>;
@@ -223,6 +225,7 @@ function revalidateSnapshot(snapshot: MarketSnapshot, settings: TradingSettings,
 export function createPaperService(dependencies: PaperServiceDependencies = {}) {
   const dbFor = dependencies.getDb ?? getDb;
   const market = dependencies.market ?? binance;
+  const candles = dependencies.candles ?? candleService;
   const now = dependencies.now ?? Date.now;
 
   async function reportEvent(level: "INFO" | "WARN" | "ERROR" | "SUCCESS", category: string, message: string, symbol?: string) {
@@ -302,8 +305,8 @@ export function createPaperService(dependencies: PaperServiceDependencies = {}) 
       const correlations: Record<string, number | null> = {};
       if (preflightRows.length > 0) {
         const candleMap = new Map(await Promise.all(symbols.map(async (symbol) => {
-          const candles = await market.getCandles(symbol, "15m", preflightSettings.correlationWindow + 2);
-          return [symbol, candles] as const;
+          const rows = await candles.getCandles(symbol, "15m", preflightSettings.correlationWindow + 2);
+          return [symbol, rows] as const;
         })));
         const candidateCandles = candleMap.get(opportunity.symbol) ?? [];
         for (const row of preflightRows) {

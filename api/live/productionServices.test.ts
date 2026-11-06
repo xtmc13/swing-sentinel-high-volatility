@@ -374,7 +374,10 @@ describe("production service composition with fake exchange", () => {
       accountingStore: new InMemoryAccountingStore(),
       dailyRisk: { evaluate: async (_dayKey, equity) => ({ dayStartEquity: equity, dailyLocked: false }) },
       market: {
-        getCandles: async (symbol) => Array.from({ length: 62 }, (_, index) => ({
+        getCandles: vi.fn(async () => { throw new Error("K-line REST is forbidden"); }),
+      },
+      candles: {
+        getCandles: async (symbol: string) => Array.from({ length: 62 }, (_, index) => ({
           time: now() - (62 - index) * 900_000,
           closeTime: now() - (61 - index) * 900_000,
           open: 100, high: 110, low: 90, volume: 1000,

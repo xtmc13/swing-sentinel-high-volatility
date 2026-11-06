@@ -3,6 +3,8 @@ import {
   DEFAULT_SETTINGS,
   type AccountSnapshot,
   type Candle,
+  type CandleInterval,
+  type CandleUpdate,
   type Market,
   type MarketQuality,
   type Opportunity,
@@ -140,6 +142,49 @@ const normalRiskData: EngineRiskData = {
   spreadBaselineBps: Array(120).fill(1),
 };
 
+function localCandleProvider(options: {
+  source: () => "MAINNET" | "TESTNET";
+  sourceGeneration: () => number;
+  baselineCandles?: (source: "MAINNET" | "TESTNET") => Candle[];
+  localCandles?: (symbol: string, interval: CandleInterval) => Candle[];
+}) {
+  let healthState: "BOOTSTRAPPING" | "LIVE_STREAMING" | "RECOVERING" | "STOPPED" = "LIVE_STREAMING";
+  const listeners = new Set<(update: CandleUpdate) => void | Promise<void>>();
+  const bars = new Map<string, Candle[]>();
+  return {
+    getCandles: vi.fn(async (symbol: string, interval: CandleInterval, limit: number) => {
+      if (healthState !== "LIVE_STREAMING") throw Object.assign(new Error(`本地K线未就绪：${healthState}`), { state: healthState });
+      const candles = bars.get(`${symbol}:${interval}`) ?? options.localCandles?.(symbol, interval)
+        ?? (interval === "5m" ? options.baselineCandles?.(options.source()) : undefined) ?? [];
+      return candles.slice(-limit);
+    }),
+    onClosed: (listener: (update: CandleUpdate) => void | Promise<void>) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    getHealth: (symbol: string) => ({
+      symbol,
+      source: options.source(),
+      sourceGeneration: options.sourceGeneration(),
+      state: healthState,
+      errorReason: healthState === "LIVE_STREAMING" ? null : `本地缓存${healthState}`,
+      lastAggregateTradeId: null,
+      lastTradeTime: null,
+      lastClosedTime: null,
+      lastReconciledTime: null,
+      recoveryCount: healthState === "RECOVERING" ? 1 : 0,
+      bufferedTrades: 0,
+    }),
+    setCandles: (symbol: string, interval: CandleInterval, candles: Candle[]) => {
+      bars.set(`${symbol}:${interval}`, candles);
+    },
+    setHealth: (state: typeof healthState) => { healthState = state; },
+    emit: async (update: CandleUpdate) => {
+      await Promise.all([...listeners].map((listener) => listener(update)));
+    },
+  };
+}
+
 interface HarnessOptions {
   symbols?: string[];
   settings?: Partial<TradingSettings>;
@@ -149,6 +194,7 @@ interface HarnessOptions {
   sourceHealthy?: boolean;
   stableSince?: number | null;
   baselineCandles?: (source: "MAINNET" | "TESTNET") => Candle[];
+  localCandles?: (symbol: string, interval: CandleInterval) => Candle[];
   oneMinute?: () => NonNullable<ReturnType<EngineMonitor["getSymbolMetrics"]>>["oneMinute"];
   dependencies?: Partial<TradingEngineDependencies>;
 }
@@ -218,6 +264,12 @@ function harness(options: HarnessOptions = {}) {
       maxLatencyMs: 1,
     }),
   };
+  const candles = localCandleProvider({
+    source: () => dataSource,
+    sourceGeneration: () => sourceGeneration,
+    baselineCandles: options.baselineCandles,
+    localCandles: options.localCandles,
+  });
   const dependencies: TradingEngineDependencies = {
     now: () => now,
     market: {
@@ -226,10 +278,11 @@ function harness(options: HarnessOptions = {}) {
       isConnected: true,
       getMarkets: async () => symbols.map(market),
       getMarketSnapshot: async () => { throw new Error("not used"); },
-      getCandles: async () => [],
-      getBaselineCandles: async () => options.baselineCandles?.(dataSource) ?? [],
+      getCandles: vi.fn(async () => { throw new Error("K-line REST is forbidden"); }),
+      getBaselineCandles: vi.fn(async () => { throw new Error("Baseline K-line REST is forbidden"); }),
     } as TradingEngineDependencies["market"] & { sourceGeneration: number },
     monitor,
+    candles: candles as never,
     getSettings: async () => settings,
     getOpenPositions: async () => [],
     getAccountSnapshot: async () => account,
@@ -260,6 +313,7 @@ function harness(options: HarnessOptions = {}) {
   const engine = createTradingEngine(dependencies);
   return {
     engine,
+    candles,
     settings,
     states,
     savedStates,
@@ -360,6 +414,10 @@ function momentumEngineHarness(
     settings: { autoTrade, momentumEnabled: true, strategyMode: "MOMENTUM" },
     riskData,
     states: { BTCUSDT: state("BTCUSDT") },
+    localCandles: (_symbol, interval) => interval === "4h"
+      ? momentumCandles(200, 4 * 60 * 60_000)
+      : interval === "1h" ? momentumCandles(200, 60 * 60_000)
+        : interval === "15m" ? momentumCandles(60, 15 * 60_000) : oneMinute,
     dependencies: {
       executionCoordinator: coordinator as never,
       market: {
@@ -368,11 +426,8 @@ function momentumEngineHarness(
         isConnected: true,
         getMarkets: async () => [market("BTCUSDT")],
         getMarketSnapshot: async () => { throw new Error("not used"); },
-        getCandles: async (_symbol, interval) => interval === "4h"
-          ? momentumCandles(200, 4 * 60 * 60_000)
-          : interval === "1h" ? momentumCandles(200, 60 * 60_000)
-            : interval === "15m" ? momentumCandles(60, 15 * 60_000) : oneMinute,
-        getBaselineCandles: async () => [],
+        getCandles: vi.fn(async () => { throw new Error("K-line REST is forbidden"); }),
+        getBaselineCandles: vi.fn(async () => { throw new Error("Baseline K-line REST is forbidden"); }),
       },
     },
   });
@@ -388,6 +443,83 @@ async function seedMomentumVolatilityBaseline(engine: ReturnType<typeof createTr
     ...frame, sequence: 2, event_time: START - 20, received_time: START - 10, realized_volatility: 0.01,
   });
 }
+
+function swingUpdate(closed: boolean, closeTime = START - 1000, interval: CandleInterval = "5m"): CandleUpdate {
+  return {
+    symbol: "BTCUSDT",
+    interval,
+    closed,
+    synthetic: false,
+    candle: {
+      time: (closeTime - 300_000) / 1000,
+      closeTime,
+      open: 100,
+      high: 101,
+      low: 99,
+      close: 100.5,
+      volume: 100,
+    },
+  };
+}
+
+async function analyzeClosedSwing(h: ReturnType<typeof harness>, symbol = "BTCUSDT", closeTime = START - 1000) {
+  await h.engine.refreshMarkets();
+  await h.candles.emit({ ...swingUpdate(true, closeTime), symbol });
+}
+
+describe("Task 6 本地实时K线策略切换", () => {
+  it("只有5M收盘事件立即分析且同一closeTime和方向只开仓一次", async () => {
+    const h = harness({ settings: { autoTrade: true } });
+    await h.engine.refreshMarkets();
+
+    await h.candles.emit(swingUpdate(false));
+    await h.candles.emit(swingUpdate(true, START - 1000, "1m"));
+    expect(h.analyses()).toBe(0);
+    expect(h.opened).toHaveLength(0);
+
+    await h.candles.emit(swingUpdate(true));
+    expect(h.analyses()).toBe(1);
+    expect(h.opened).toHaveLength(1);
+
+    await h.candles.emit(swingUpdate(true));
+    expect(h.analyses()).toBe(1);
+    expect(h.opened).toHaveLength(1);
+  });
+
+  it("常规tick不再按45秒生成SWING信号", async () => {
+    const h = harness({ settings: { autoTrade: true } });
+
+    await h.engine.tick();
+    await h.advance(45_000);
+    await h.engine.tick();
+
+    expect(h.analyses()).toBe(0);
+    expect(h.opened).toHaveLength(0);
+  });
+
+  it("手动扫描只读本地缓存且恢复中明确返回未就绪原因", async () => {
+    const h = harness({ settings: { autoTrade: true } });
+    h.candles.setHealth("RECOVERING");
+
+    await expect(h.engine.scan(true)).rejects.toMatchObject({
+      ready: false,
+      state: "RECOVERING",
+      reasons: [expect.stringContaining("BTCUSDT")],
+    });
+    expect(h.analyses()).toBe(0);
+    expect(h.opened).toHaveLength(0);
+  });
+
+  it("手动扫描生成诊断但不绕过5M收盘事件开仓", async () => {
+    const h = harness({ settings: { autoTrade: true } });
+
+    const result = await h.engine.scan(true);
+
+    expect(result).toHaveLength(1);
+    expect(h.analyses()).toBe(1);
+    expect(h.opened).toHaveLength(0);
+  });
+});
 
 describe("三态引擎编排", () => {
   it("内部动量候选经 engine 健康和状态门后只通过 coordinator 开仓", async () => {
@@ -469,7 +601,7 @@ describe("三态引擎编排", () => {
       },
     });
 
-    await h.engine.scan(true);
+    await analyzeClosedSwing(h);
 
     expect(open).toHaveBeenCalledTimes(1);
     expect(openPaperPosition).not.toHaveBeenCalled();
@@ -487,16 +619,22 @@ describe("三态引擎编排", () => {
       },
     });
 
-    await h.engine.scan(true);
+    await h.engine.refreshMarkets();
+    positions.mockClear();
+    await h.candles.emit(swingUpdate(true));
 
     expect(positions).toHaveBeenCalledTimes(1);
     expect(getOpenPositions).not.toHaveBeenCalled();
     expect(open).not.toHaveBeenCalled();
   });
 
-  it("NORMAL 只在 45 秒正式扫描生成并执行新信号，不因风险 tick 加速开仓", async () => {
+  it("NORMAL 风险 tick 不生成信号，只有新的5M收盘才分析和开仓", async () => {
     const h = harness({ settings: { autoTrade: true } });
     await h.engine.tick();
+    expect(h.analyses()).toBe(0);
+    expect(h.opened).toHaveLength(0);
+
+    await h.candles.emit(swingUpdate(true));
     expect(h.analyses()).toBe(1);
     expect(h.opened).toHaveLength(1);
 
@@ -504,11 +642,12 @@ describe("三态引擎编排", () => {
     await h.engine.tick();
     await h.advance(34_999);
     await h.engine.tick();
+    await h.advance(1);
+    await h.engine.tick();
     expect(h.analyses()).toBe(1);
     expect(h.opened).toHaveLength(1);
 
-    await h.advance(1);
-    await h.engine.tick();
+    await h.candles.emit(swingUpdate(true, START + 44_000));
     expect(h.analyses()).toBe(2);
     expect(h.opened).toHaveLength(2);
   });
@@ -519,6 +658,7 @@ describe("三态引擎编排", () => {
       states: { BTCUSDT: { ...state("BTCUSDT", "HIGH"), stableSince: START } },
     });
     await h.engine.tick();
+    await h.candles.emit(swingUpdate(true));
     await h.advance(10_000);
     await h.engine.tick();
     await h.advance(10_000);
@@ -530,8 +670,8 @@ describe("三态引擎编排", () => {
 
     await h.advance(25_000);
     await h.engine.tick();
-    expect(h.analyses()).toBe(2);
-    expect(h.opened).toHaveLength(2);
+    expect(h.analyses()).toBe(1);
+    expect(h.opened).toHaveLength(1);
   });
 
   it("EXTREME 保留衰竭诊断但立即阻断新开仓", async () => {
@@ -540,6 +680,7 @@ describe("三态引擎编排", () => {
       states: { BTCUSDT: state("BTCUSDT", "EXTREME") },
     });
     await h.engine.tick();
+    await h.candles.emit(swingUpdate(true));
     expect(h.opened).toHaveLength(0);
     expect(h.analyses()).toBe(1);
     expect(h.engine.opportunities).toHaveLength(1);
@@ -561,7 +702,7 @@ describe("三态引擎编排", () => {
     expect(h.engine.opportunities[0]?.status).toBe("BLOCKED");
   });
 
-  it("恢复只清理积压机会，随后必须重新扫描生成新信号才可开仓", async () => {
+  it("恢复只清理积压机会，随后必须由新5M收盘生成新信号才可开仓", async () => {
     const h = harness({
       settings: { autoTrade: true },
       states: { BTCUSDT: { ...state("BTCUSDT", "EXTREME"), stableSince: START - 180_000 } },
@@ -575,7 +716,7 @@ describe("三态引擎编排", () => {
     expect(h.engine.opportunities).toHaveLength(0);
     expect(h.opened).toHaveLength(0);
 
-    await h.engine.scan(true);
+    await analyzeClosedSwing(h);
     expect(h.opened).toHaveLength(1);
     expect(h.opened[0].signalCloseTime).toBe(START - 1000);
     expect(h.opened[0].stateVersion).toBe(2);
@@ -621,7 +762,7 @@ describe("三态引擎编排", () => {
     expect(maximum).toBeLessThanOrEqual(3);
   });
 
-  it("状态迁移持久化版本和审计，手动扫描也只通过统一执行入口开仓", async () => {
+  it("状态迁移持久化版本和审计，收盘开仓只通过统一执行入口", async () => {
     const highRisk: EngineRiskData = {
       ...normalRiskData,
       currentAtr: 90,
@@ -637,6 +778,9 @@ describe("三态引擎编排", () => {
     expect(h.states.get("BTCUSDT")?.version).toBe(1);
     expect(h.savedStates.length).toBeGreaterThan(0);
     expect(h.events.some((event) => event.category === "三态迁移" && event.message.includes("NORMAL→HIGH"))).toBe(true);
+    expect(h.opened).toHaveLength(0);
+
+    await analyzeClosedSwing(h);
     expect(h.opened).toHaveLength(1);
     expect(h.opened[0].stateVersion).toBe(1);
   });
@@ -661,7 +805,7 @@ describe("三态引擎编排", () => {
         },
       },
     });
-    await h.engine.scan(true);
+    await analyzeClosedSwing(h);
     expect(admission).toBe(false);
     expect(h.opened).toHaveLength(0);
     expect(h.events.some((event) => event.category === "风险拒绝" && event.message.includes("行情监测断开"))).toBe(true);
@@ -751,7 +895,9 @@ describe("三态引擎编排", () => {
         },
       },
     });
-    await expect(h.engine.scan(true)).resolves.toBeDefined();
+    for (const symbol of ["BTCUSDT", "ETHUSDT", "SOLUSDT"]) {
+      await analyzeClosedSwing(h, symbol);
+    }
     expect(h.opened.map((item) => item.symbol)).toEqual(["BTCUSDT", "SOLUSDT"]);
     expect(h.events.some((event) => event.category === "单币执行失败" && event.symbol === "ETHUSDT")).toBe(true);
   });
@@ -896,17 +1042,7 @@ describe("三态引擎编排", () => {
     };
     const h = harness({
       oneMinute: () => latest,
-      dependencies: {
-        market: {
-          dataSource: "MAINNET",
-          sourceGeneration: 0,
-          isConnected: true,
-          getMarkets: async () => [market("BTCUSDT")],
-          getMarketSnapshot: async () => { throw new Error("not used"); },
-          getCandles: async () => closed,
-          getBaselineCandles: async () => [],
-        },
-      },
+      localCandles: (_symbol, interval) => interval === "1m" ? closed : [],
     });
 
     const initial = await h.engine["loadRiskData"]("BTCUSDT", h.settings);
@@ -970,12 +1106,12 @@ describe("三态引擎编排", () => {
       },
     });
 
-    await h.engine.scan(true);
+    await analyzeClosedSwing(h);
 
     expect(admission).toBe(false);
   });
 
-  it("执行准入回调拒绝扫描后发生的数据源代际切换", async () => {
+  it("执行准入回调拒绝收盘分析后发生的数据源代际切换", async () => {
     let admission: boolean | undefined;
     const h = harness({
       settings: { autoTrade: true },
@@ -988,7 +1124,7 @@ describe("三态引擎编排", () => {
       },
     });
 
-    await h.engine.scan(true);
+    await analyzeClosedSwing(h);
 
     expect(admission).toBe(false);
   });

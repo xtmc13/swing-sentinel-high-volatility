@@ -3,7 +3,7 @@ import { TRPCError } from "@trpc/server";
 import { desc, eq } from "drizzle-orm";
 import { createRouter, publicQuery } from "./middleware";
 import { adminQuery } from "./admin";
-import { engine } from "./services/engine";
+import { engine, ManualScanNotReadyError } from "./services/engine";
 import { binance } from "./services/binance";
 import {
   getSettings, getAccount, saveSettings, getRecentTrades,
@@ -204,7 +204,16 @@ export const tradingRouter = createRouter({
     symbol: z.string().regex(/^[A-Z0-9]{5,20}$/),
     interval: z.enum(["5m", "15m", "1h", "4h"]),
   })).query(({ input }) => binance.getCandles(input.symbol, input.interval, 300)),
-  scan: adminQuery.mutation(() => engine.scan(true)),
+  scan: adminQuery.mutation(async () => {
+    try {
+      return await engine.scan(true);
+    } catch (error) {
+      if (error instanceof ManualScanNotReadyError) {
+        throw new TRPCError({ code: "PRECONDITION_FAILED", message: error.message, cause: error });
+      }
+      throw error;
+    }
+  }),
   saveSettings: adminQuery.input(settingsInput).mutation(async ({ input }) => {
     const settings = await getSettings();
     await saveSettings({ ...settings, ...input });

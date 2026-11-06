@@ -134,6 +134,8 @@ class FakeCandleService {
   readonly trades: AggregateTradeInput[] = [];
   readonly reconnects: string[] = [];
   stopCalls = 0;
+  private readonly startResolvers: (() => void)[] = [];
+  private readonly reconnectResolvers: (() => void)[] = [];
   private readonly runtimes = new Map<string, {
     sourceGeneration: number;
     state: "BOOTSTRAPPING" | "LIVE_STREAMING" | "RECOVERING" | "STOPPED";
@@ -141,13 +143,25 @@ class FakeCandleService {
     recoveryCount: number;
   }>();
 
-  constructor(private readonly source: DataSource = "MAINNET") {}
+  constructor(
+    private readonly source: DataSource = "MAINNET",
+    private readonly manualLifecycle = false,
+  ) {}
 
   async start(symbols: string[], sourceGeneration: number) {
     this.starts.push({ symbols: [...symbols], sourceGeneration });
     for (const symbol of symbols) {
-      this.runtimes.set(symbol, { sourceGeneration, state: "LIVE_STREAMING", lastTrade: null, recoveryCount: 0 });
+      this.runtimes.set(symbol, { sourceGeneration, state: "BOOTSTRAPPING", lastTrade: null, recoveryCount: 0 });
     }
+    if (this.manualLifecycle) await new Promise<void>((resolve) => this.startResolvers.push(resolve));
+    for (const symbol of symbols) {
+      const runtime = this.runtimes.get(symbol);
+      if (runtime?.state === "BOOTSTRAPPING") runtime.state = "LIVE_STREAMING";
+    }
+  }
+
+  completeNextStart() {
+    this.startResolvers.shift()?.();
   }
 
   async stop() {
@@ -168,6 +182,12 @@ class FakeCandleService {
       runtime.state = "RECOVERING";
       runtime.recoveryCount += 1;
     }
+    if (this.manualLifecycle) await new Promise<void>((resolve) => this.reconnectResolvers.push(resolve));
+    if (this.manualLifecycle && runtime?.state === "RECOVERING") runtime.state = "LIVE_STREAMING";
+  }
+
+  completeNextReconnect() {
+    this.reconnectResolvers.shift()?.();
   }
 
   getHealth(symbol: string) {
@@ -211,9 +231,10 @@ function setup(options: {
   symbols?: string[];
   fetch?: typeof fetch;
   maxStreamsPerConnection?: number;
+  candleService?: FakeCandleService;
 } = {}) {
   const sockets: FakeWebSocket[] = [];
-  const candles = new FakeCandleService();
+  const candles = options.candleService ?? new FakeCandleService();
   const fetchFake = options.fetch ?? (async () => { throw new Error("unexpected REST"); }) as typeof fetch;
   const client = new BinanceFuturesClient({
     source: "MAINNET",
@@ -279,7 +300,7 @@ describe("WebSocket 快速风险监测", () => {
     ]);
   });
 
-  it("Task 5 完整转发原始成交身份并只统计真实 aggTrade ID 缺口", async () => {
+  it("Task 5 review 完整转发原始成交身份且不从非连续 ID 伪造缺口", async () => {
     const { monitor, sockets, candles } = setup();
     sockets[0].open();
     sockets[0].message(tradeEvent("BTCUSDT", 100, NOW - 5, NOW - 4, "100.25", "2.5"));
@@ -295,13 +316,13 @@ describe("WebSocket 快速风险监测", () => {
       price: 100.25,
       quantity: 2.5,
     });
-    expect(monitor.getSymbolMetrics("BTCUSDT")).toMatchObject({ missedMessages: 0, lastTradeAt: NOW - 5 });
+    expect(monitor.getSymbolMetrics("BTCUSDT")).toMatchObject({ missedMessages: null, lastTradeAt: NOW - 5 });
 
     sockets[0].message(tradeEvent("BTCUSDT", 103, NOW - 3, NOW - 2));
     sockets[0].message(tradeEvent("BTCUSDT", 103, NOW - 3, NOW - 2));
     await vi.waitFor(() => expect(candles.trades).toHaveLength(3));
-    expect(monitor.getSymbolMetrics("BTCUSDT")?.missedMessages).toBe(2);
-    expect(monitor.getMetrics()).toMatchObject({ missedMessages: 2, lastTradeAt: NOW - 3 });
+    expect(monitor.getSymbolMetrics("BTCUSDT")?.missedMessages).toBeNull();
+    expect(monitor.getMetrics()).toMatchObject({ missedMessages: null, lastTradeAt: NOW - 3 });
   });
 
   it("Task 5 非法成交不进入 CandleService 或伪造缺口指标", () => {
@@ -364,6 +385,53 @@ describe("WebSocket 快速风险监测", () => {
       usage: "RISK_ONLY",
       formalSignalEligible: false,
     });
+  });
+
+  it("Task 5 review 启动恢复完成后立即发布缓冲成交形成的 1M 和质量", async () => {
+    const candles = new FakeCandleService("MAINNET", true);
+    const { monitor, sockets } = setup({ candleService: candles });
+    sockets.forEach((socket) => socket.open());
+    sockets[1].message(bookEvent("BTCUSDT"));
+    sockets[0].message(markEvent("BTCUSDT"));
+    sockets[0].message(tradeEvent("BTCUSDT"));
+    await vi.waitFor(() => expect(candles.trades).toHaveLength(1));
+    expect(monitor.getSymbolMetrics("BTCUSDT")?.oneMinute).toBeNull();
+
+    candles.completeNextStart();
+    await vi.waitFor(() => expect(monitor.getSymbolMetrics("BTCUSDT")?.oneMinute?.candle.volume).toBe(2.5));
+
+    expect(monitor.getSymbolMetrics("BTCUSDT")?.quality.valid).toBe(true);
+    expect(monitor.getSymbolMetrics("BTCUSDT")?.oneMinute).toMatchObject({
+      closed: false,
+      usage: "RISK_ONLY",
+      formalSignalEligible: false,
+    });
+  });
+
+  it("Task 5 review 重连恢复完成后用缓冲成交刷新 forming 1M", async () => {
+    vi.useFakeTimers();
+    const candles = new FakeCandleService("MAINNET", true);
+    const { monitor, sockets } = setup({ candleService: candles });
+    candles.completeNextStart();
+    await vi.advanceTimersByTimeAsync(0);
+    sockets.forEach((socket) => socket.open());
+    sockets[1].message(bookEvent("BTCUSDT"));
+    sockets[0].message(markEvent("BTCUSDT"));
+    sockets[0].message(tradeEvent("BTCUSDT", 100));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(monitor.getSymbolMetrics("BTCUSDT")?.oneMinute?.candle.volume).toBe(2.5);
+
+    sockets[0].disconnect();
+    await vi.advanceTimersByTimeAsync(1000);
+    sockets[2].open();
+    sockets[1].message(bookEvent("BTCUSDT", 2));
+    sockets[2].message(markEvent("BTCUSDT"));
+    sockets[2].message(tradeEvent("BTCUSDT", 101, NOW, NOW, "101", "3"));
+    candles.completeNextReconnect();
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(monitor.getSymbolMetrics("BTCUSDT")?.oneMinute?.candle).toMatchObject({ close: 101, volume: 3 });
+    expect(monitor.getSymbolMetrics("BTCUSDT")?.quality.valid).toBe(true);
   });
 
   it("单连接断开只降级该连接上的符号", () => {

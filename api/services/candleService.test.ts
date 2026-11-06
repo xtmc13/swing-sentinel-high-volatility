@@ -231,6 +231,25 @@ describe("CandleService startup seam", () => {
     expect((await repository.loadCursor("MAINNET", "BTCUSDT"))?.state).toBe("LIVE_STREAMING");
   });
 
+  it("Task 5 review rapid overlapping starts keep one timer and one current-runtime restore", async () => {
+    vi.useFakeTimers();
+    const { service, client } = setup();
+    const original = client.handler;
+    let restores = 0;
+    client.handler = async (...args) => {
+      if (args[1] === "4h") restores += 1;
+      return original(...args);
+    };
+
+    const first = service.start(["BTCUSDT"], 7);
+    const second = service.start(["BTCUSDT"], 7);
+    await Promise.all([first, second]);
+
+    expect(vi.getTimerCount()).toBe(1);
+    expect(restores).toBe(1);
+    expect(service.getHealth("BTCUSDT")).toMatchObject({ state: "LIVE_STREAMING", sourceGeneration: 7 });
+  });
+
   it("loads durable history before controlled REST and rejects a local/REST seam disagreement", async () => {
     const { service, repository, client } = setup();
     await seedCompleteHistory(repository);

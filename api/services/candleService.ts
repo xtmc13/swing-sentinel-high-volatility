@@ -161,8 +161,8 @@ export class CandleService {
 
     const stopping = this.stop();
     const runId = this.runId;
-    for (const symbol of uniqueSymbols) {
-      this.runtimes.set(symbol, {
+    const startedRuntimes = uniqueSymbols.map(symbol => {
+      const runtime: SymbolRuntime = {
         symbol,
         source: this.client.dataSource,
         sourceGeneration,
@@ -180,9 +180,12 @@ export class CandleService {
         transition: 0,
         queue: Promise.resolve(),
         pending: new Set(),
-      });
-    }
+      };
+      this.runtimes.set(symbol, runtime);
+      return runtime;
+    });
     await stopping;
+    if (runId !== this.runId) return;
     this.timer = setInterval(() => {
       for (const runtime of this.runtimes.values()) {
         if (runtime.state === "LIVE_STREAMING") {
@@ -192,8 +195,8 @@ export class CandleService {
     }, this.closeCheckIntervalMs);
     this.timer.unref?.();
 
-    const results = await Promise.allSettled(uniqueSymbols.map(symbol =>
-      this.enqueue(this.runtimes.get(symbol)!, () => this.restore(this.runtimes.get(symbol)!, null, true, 0))
+    const results = await Promise.allSettled(startedRuntimes.map(runtime =>
+      this.enqueue(runtime, () => this.restore(runtime, null, true, 0))
     ));
     const failed = results.find((result): result is PromiseRejectedResult => result.status === "rejected");
     if (failed) throw failed.reason;

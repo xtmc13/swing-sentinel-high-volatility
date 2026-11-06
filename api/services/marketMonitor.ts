@@ -137,7 +137,6 @@ interface SymbolState {
   reconnects: number;
   messages: number;
   missedMessages: number | null;
-  lastAggregateTradeId: number | null;
   lastTradeAt: number | null;
   lastRecoveryAt: number | null;
   lastMessageAt: number | null;
@@ -243,7 +242,6 @@ export class MarketMonitor {
         reconnects: 0,
         messages: 0,
         missedMessages: null,
-        lastAggregateTradeId: null,
         lastTradeAt: null,
         lastRecoveryAt: null,
         lastMessageAt: null,
@@ -257,7 +255,9 @@ export class MarketMonitor {
       const lifecycle = uniqueSymbols.length > 0
         ? this.candleService.start(uniqueSymbols, this.runSourceGeneration)
         : this.candleService.stop();
-      void lifecycle.catch((error) => this.onCandleFailure(generation, null, error));
+      void lifecycle.then(() => {
+        this.refreshRestoredFormingCandles(generation, uniqueSymbols);
+      }).catch((error) => this.onCandleFailure(generation, null, error));
     }
     const symbolsPerConnection = Math.max(1, Math.floor(this.maxStreamsPerConnection / 3));
     for (let offset = 0; offset < uniqueSymbols.length; offset += symbolsPerConnection) {
@@ -363,7 +363,7 @@ export class MarketMonitor {
           void this.candleService.handleReconnect(symbol).then(() => {
             if (this.generation !== generation || this.states.get(symbol) !== state) return;
             state.candleError = null;
-            this.refreshSymbol(state);
+            this.refreshRestoredFormingCandles(generation, [symbol]);
           }).catch((error) => this.onCandleFailure(generation, symbol, error));
         }
       }
@@ -463,12 +463,6 @@ export class MarketMonitor {
     }
 
     this.recordMessage(state, eventTime);
-    if (state.lastAggregateTradeId === null) {
-      state.missedMessages = 0;
-    } else if (aggregateTradeId > state.lastAggregateTradeId) {
-      state.missedMessages = (state.missedMessages ?? 0) + aggregateTradeId - state.lastAggregateTradeId - 1;
-    }
-    state.lastAggregateTradeId = Math.max(state.lastAggregateTradeId ?? aggregateTradeId, aggregateTradeId);
     state.lastTradeAt = tradeTime;
     const trade: AggregateTradeInput = {
       source: this.source,
@@ -505,6 +499,21 @@ export class MarketMonitor {
       this.refreshSymbol(state);
     } catch {
       return;
+    }
+  }
+
+  private refreshRestoredFormingCandles(generation: number, symbols: string[]) {
+    if (this.generation !== generation || !this.candleService) return;
+    for (const symbol of symbols) {
+      const state = this.states.get(symbol);
+      if (!state) continue;
+      try {
+        const health = this.candleService.getHealth(symbol);
+        if (health.lastTradeTime !== null) this.refreshFormingCandle(state, health.lastTradeTime);
+        else this.refreshSymbol(state);
+      } catch (error) {
+        this.onCandleFailure(generation, symbol, error);
+      }
     }
   }
 

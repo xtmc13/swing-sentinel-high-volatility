@@ -232,6 +232,25 @@ describeDatabase("Task 4 真实数据库原子执行", () => {
     expect(row.stopPrice).toBe(99);
   });
 
+  it("实时价格立即止盈且重复事件只写一笔 CLOSE", async () => {
+    await seedState("BTCUSDT");
+    const market = new FakeMarket();
+    const paperService = service(independentDb(), market);
+    const opened = await paperService.openPaperPosition(opportunity("BTCUSDT"));
+    expect(opened.ok).toBe(true);
+    if (!opened.ok) return;
+    market.snapshotHook = async () => { throw new Error("实时路径不得重新拉取行情"); };
+
+    await Promise.all(Array.from({ length: 6 }, () => paperService.onRiskPrice("BTCUSDT", 104.4, NOW, 0)));
+
+    const db = connection.getDb();
+    expect(await db.select().from(schema.executionOrders).where(and(
+      eq(schema.executionOrders.positionId, opened.positionId),
+      eq(schema.executionOrders.purpose, "CLOSE"),
+    ))).toHaveLength(1);
+    expect((await db.select().from(schema.positions).where(eq(schema.positions.id, opened.positionId)))[0].status).toBe("CLOSED");
+  });
+
   it("普通 trailing 读旧值后也不能覆盖另一连接已收紧的止损", async () => {
     await seedState("BTCUSDT");
     const market = new FakeMarket();

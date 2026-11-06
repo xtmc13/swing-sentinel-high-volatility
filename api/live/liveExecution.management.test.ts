@@ -473,4 +473,124 @@ describe("signed LIVE account and position management", () => {
     expect(h.alerts.length).toBeGreaterThan(0);
     expect(cancellations).toHaveLength(0);
   });
+
+  it("reacts to target prices immediately and deduplicates repeated events without account REST", async () => {
+    const h = harness();
+    await h.open();
+    h.protect();
+    let accountCalls = 0;
+    let positionRiskCalls = 0;
+    const account = h.gateway.account;
+    const positionRisk = h.gateway.positionRisk;
+    h.gateway.account = async () => { accountCalls += 1; return account(); };
+    h.gateway.positionRisk = async () => { positionRiskCalls += 1; return positionRisk(); };
+
+    await Promise.all(Array.from({ length: 8 }, () => h.adapter.onRiskPrice("BTCUSDT", 111, NOW, 0)));
+
+    expect(h.placed.filter((order) => order.type === "MARKET")).toHaveLength(1);
+    expect(accountCalls).toBe(0);
+    expect(positionRiskCalls).toBe(0);
+    expect(await h.store.getOrder("protect-intent-live")).toMatchObject({ status: "NEW" });
+  });
+
+  it("tightens from a realtime price using the confirmed local position without signed REST", async () => {
+    const h = harness();
+    await h.open();
+    h.protect();
+    let accountCalls = 0;
+    let positionRiskCalls = 0;
+    const account = h.gateway.account;
+    const positionRisk = h.gateway.positionRisk;
+    h.gateway.account = async () => { accountCalls += 1; return account(); };
+    h.gateway.positionRisk = async () => { positionRiskCalls += 1; return positionRisk(); };
+
+    await h.adapter.onRiskPrice("BTCUSDT", 110.004, NOW, 0);
+
+    expect(h.placed.filter((order) => order.type === "STOP_MARKET" && order.stopPrice === "104.5")).toHaveLength(1);
+    expect(await h.store.getPosition(seed.id)).toMatchObject({ stopPrice: "104.5" });
+    expect(accountCalls).toBe(0);
+    expect(positionRiskCalls).toBe(0);
+  });
+
+  it("keeps an UNKNOWN realtime close deduplicated until the existing recovery confirms it", async () => {
+    const h = harness();
+    await h.open();
+    h.protect();
+    const placeOrder = h.gateway.placeOrder;
+    h.gateway.placeOrder = async (request) => {
+      if (request.type === "MARKET") {
+        h.placed.push(request);
+        throw new Error("transport timeout");
+      }
+      return placeOrder(request);
+    };
+
+    await h.adapter.onRiskPrice("BTCUSDT", 111, NOW, 0);
+    await h.adapter.onRiskPrice("BTCUSDT", 111, NOW, 0);
+
+    expect(h.placed.filter((order) => order.type === "MARKET")).toHaveLength(1);
+    expect(await h.store.getOrder(`close-${seed.id}`)).toMatchObject({ status: "UNKNOWN" });
+    expect(await h.store.getOrder("protect-intent-live")).toMatchObject({ status: "NEW" });
+    h.gateway.queryOrder = async (request) => ({
+      symbol: request.symbol, orderId: 999, clientOrderId: request.origClientOrderId ?? "order", price: "0",
+      origQty: "1", executedQty: "0", status: "NEW", side: "SELL",
+      positionSide: "BOTH", type: "MARKET", reduceOnly: true,
+    });
+    await expect(h.adapter.machine.recover(`close-${seed.id}`)).resolves.toMatchObject({ status: "NEW" });
+    expect(h.placed.filter((order) => order.type === "MARKET")).toHaveLength(1);
+  });
+
+  it("updates the confirmed local view when the private stream uses the state machine directly", async () => {
+    const h = harness();
+    await h.open();
+    h.protect();
+    expect(await h.adapter.localPositions()).toMatchObject([{ qty: 1 }]);
+    h.store.addOrder({
+      ...(await h.store.getOrder("entry-live"))!,
+      id: "entry-add-row",
+      clientOrderId: "entry-add",
+      exchangeOrderId: "3",
+      status: "NEW",
+      executedQuantity: "0",
+    });
+
+    await h.adapter.machine.handleFill("entry-add", {
+      exchangeTradeId: "private-trade-2", exchangeOrderId: "3", symbol: "BTCUSDT", side: "BUY",
+      positionSide: "BOTH", price: "101", quantity: "1", commission: "0", commissionAsset: "USDT",
+      realizedPnl: "0", isMaker: false, executedAt: NOW,
+    }, h.positionSeed);
+
+    expect(await h.adapter.localPositions()).toMatchObject([{ qty: 2, markPrice: 101 }]);
+  });
+
+  it("rejects stale generations and out-of-order prices instead of acting on an old view", async () => {
+    const h = harness();
+    await h.open();
+    h.protect();
+    await h.adapter.onRiskPrice("BTCUSDT", 100, NOW, 1);
+
+    await h.adapter.onRiskPrice("BTCUSDT", 111, NOW, 0);
+    expect(h.placed.filter((order) => order.type === "MARKET")).toHaveLength(0);
+
+    await h.adapter.onRiskPrice("BTCUSDT", 110.004, NOW, 1);
+    await h.adapter.onRiskPrice("BTCUSDT", 111, NOW - 1, 1);
+    expect(h.placed.filter((order) => order.type === "MARKET")).toHaveLength(0);
+  });
+
+  it("latches protective fallback exits so repeated prices do not reconcile UNKNOWN per tick", async () => {
+    const h = harness();
+    await h.open();
+    h.protect();
+    h.gateway.cancelOrder = async () => { throw new Error("cancel timeout"); };
+    let queries = 0;
+    const queryOrder = h.gateway.queryOrder;
+    h.gateway.queryOrder = async (request) => { queries += 1; return queryOrder(request); };
+
+    await h.adapter.onRiskPrice("BTCUSDT", 110.004, NOW, 0);
+    await h.adapter.onRiskPrice("BTCUSDT", 110.004, NOW, 0);
+
+    expect(h.placed.filter((order) => order.type === "MARKET")).toHaveLength(1);
+    expect(await h.store.getPosition(seed.id)).toMatchObject({ exitPending: true, stopPrice: "95" });
+    expect(queries).toBe(0);
+  });
 });

@@ -226,6 +226,12 @@ export class MainnetLiveExecutionAdapter implements ExecutionAdapter {
   private readonly replacementCounts = new Map<string, number>();
   private readonly entryMetadata = new Map<string,
     Pick<LivePositionSeed, "signalId" | "strategyType" | "breakoutPrice">>();
+  private readonly confirmedPositions = new Map<string, LivePosition>();
+  private readonly maxFavorableR = new Map<string, number>();
+  private readonly riskTails = new Map<string, Promise<void>>();
+  private readonly riskEventTimes = new Map<string, number>();
+  private latestRiskSourceGeneration = 0;
+  private confirmedPositionsLoaded: Promise<void> | null = null;
   private readonly dependencies: MainnetLiveExecutionDependencies;
 
   constructor(dependencies: MainnetLiveExecutionDependencies) {
@@ -241,6 +247,7 @@ export class MainnetLiveExecutionAdapter implements ExecutionAdapter {
         assertCurrentAdmission: dependencies.assertCurrentAdmission,
         assertOrderAdmission: dependencies.assertFreshOrderAdmission,
         accountMode: dependencies.accountMode,
+        onPosition: (position) => this.rememberConfirmedPosition(position),
       },
     );
   }
@@ -370,12 +377,63 @@ export class MainnetLiveExecutionAdapter implements ExecutionAdapter {
     };
   }
 
-  handleFill(clientOrderId: string, fill: LiveFill, seed: LivePositionSeed) {
-    return this.machine.handleFill(clientOrderId, fill, this.withEntryMetadata(seed));
+  private rememberConfirmedPosition(position: LivePosition | null): void {
+    if (!position) return;
+    if (position.status === "OPEN") this.confirmedPositions.set(position.id, position);
+    else {
+      this.confirmedPositions.delete(position.id);
+      this.maxFavorableR.delete(position.id);
+    }
   }
 
-  recover(clientOrderId: string, seed: LivePositionSeed) {
-    return this.machine.recover(clientOrderId, this.withEntryMetadata(seed));
+  private async loadConfirmedPositions(): Promise<void> {
+    if (!this.confirmedPositionsLoaded) {
+      this.confirmedPositionsLoaded = (async () => {
+        const positions = await this.dependencies.store.listOpenPositions();
+        for (const position of positions) this.confirmedPositions.set(position.id, position);
+      })();
+    }
+    try {
+      await this.confirmedPositionsLoaded;
+    } catch (error) {
+      this.confirmedPositionsLoaded = null;
+      throw error;
+    }
+  }
+
+  async localPositions(): Promise<PositionView[]> {
+    await this.loadConfirmedPositions();
+    return [...this.confirmedPositions.values()]
+      .filter((position) => position.status === "OPEN")
+      .map((position) => this.positionView(position, true));
+  }
+
+  private async serializeRisk<T>(key: string, operation: () => Promise<T>): Promise<T> {
+    const previous = this.riskTails.get(key) ?? Promise.resolve();
+    let release!: () => void;
+    const tail = new Promise<void>((resolve) => { release = resolve; });
+    this.riskTails.set(key, tail);
+    await previous;
+    try {
+      return await operation();
+    } finally {
+      release();
+      if (this.riskTails.get(key) === tail) this.riskTails.delete(key);
+    }
+  }
+
+  async handleFill(clientOrderId: string, fill: LiveFill, seed: LivePositionSeed) {
+    await this.loadConfirmedPositions();
+    const result = await this.machine.handleFill(clientOrderId, fill, this.withEntryMetadata(seed));
+    this.rememberConfirmedPosition(result.position);
+    return result;
+  }
+
+  async recover(clientOrderId: string, seed: LivePositionSeed) {
+    await this.loadConfirmedPositions();
+    const result = await this.machine.recover(clientOrderId, this.withEntryMetadata(seed));
+    this.rememberConfirmedPosition(await this.dependencies.store.getPosition(result.intentId));
+    return result;
   }
 
   async replaceOrder(clientOrderId: string, newLimitPrice: DecimalString) {
@@ -406,7 +464,8 @@ export class MainnetLiveExecutionAdapter implements ExecutionAdapter {
   }
 
   async close(positionId: string, reason = "人工平仓"): Promise<CloseExecutionResult> {
-    await this.dependencies.store.updatePosition(positionId, { exitPending: true });
+    const pending = await this.dependencies.store.updatePosition(positionId, { exitPending: true });
+    this.rememberConfirmedPosition(pending);
     const order = await this.machine.closePosition(positionId);
     if (!order) {
       return { ok: false, reason: "真实持仓不存在或已关闭", unsettled: false, alreadyClosed: true, pnl: undefined };
@@ -420,6 +479,57 @@ export class MainnetLiveExecutionAdapter implements ExecutionAdapter {
       };
     }
     return { ok: true, reason: `${reason}：REDUCE 已提交，等待实际成交`, pnl: Number.NaN, unsettled: true, alreadyClosed: false };
+  }
+
+  async onRiskPrice(symbol: string, price: number, eventTime: number, sourceGeneration: number): Promise<void> {
+    if (!Number.isFinite(price) || price <= 0 || !Number.isSafeInteger(eventTime) || eventTime < 0
+      || eventTime > this.now() || !Number.isSafeInteger(sourceGeneration) || sourceGeneration < 0
+      || sourceGeneration < this.latestRiskSourceGeneration) return;
+    this.latestRiskSourceGeneration = sourceGeneration;
+    const settings = await this.dependencies.getSettings?.();
+    if (!settings) throw new Error("LIVE 实时持仓管理缺少交易设置");
+    await this.loadConfirmedPositions();
+    const positions = [...this.confirmedPositions.values()]
+      .filter((position) => position.symbol === symbol && position.status === "OPEN");
+    for (const candidate of positions) {
+      await this.serializeRisk(`${candidate.symbol}:${candidate.positionSide}`, async () => {
+        if (sourceGeneration !== this.latestRiskSourceGeneration
+          || (this.riskEventTimes.get(candidate.id) ?? -1) > eventTime) return;
+        this.riskEventTimes.set(candidate.id, eventTime);
+        const current = this.confirmedPositions.get(candidate.id);
+        if (!current || current.status !== "OPEN" || current.exitPending) return;
+        const position = { ...current, markPrice: decimal(String(price)) };
+        this.confirmedPositions.set(position.id, position);
+        if (position.initialStopPrice == null) return;
+        const direction = position.side === "LONG" ? 1 : -1;
+        const entryPrice = Number(position.entryPrice);
+        const initialRisk = Math.abs(entryPrice - Number(position.initialStopPrice));
+        if (!(initialRisk > 0)) return;
+        const management = managePositionPrice({
+          side: position.side,
+          entryPrice,
+          stopPrice: Number(position.stopPrice),
+          targetPrice: entryPrice + direction * initialRisk * 2.2,
+          liquidationPrice: Number(position.liquidationPrice),
+          price,
+          initialRisk,
+          maxFavorableR: this.maxFavorableR.get(position.id) ?? 0,
+          mode: "NORMAL",
+          dailyLossLocked: false,
+          timedOut: this.now() - position.openedAt >= 72 * 60 * 60_000,
+          takerFeeBps: settings.takerFeeBps,
+          slippageBps: settings.slippageBps,
+        });
+        this.maxFavorableR.set(position.id, management.maxFavorableR);
+        if (management.action === "CLOSE" && management.reason) {
+          await this.close(position.id, management.reason);
+          return;
+        }
+        if (compareDecimals(String(management.stopPrice), position.stopPrice) === 0) return;
+        await this.tightenStopAtPrice(position.id, management.stopPrice, "实时移动止损", position.markPrice);
+        this.rememberConfirmedPosition(await this.dependencies.store.getPosition(position.id));
+      });
+    }
   }
 
   async manage(): Promise<void> {
@@ -464,6 +574,15 @@ export class MainnetLiveExecutionAdapter implements ExecutionAdapter {
   }
 
   async tightenStop(positionId: string, stopPrice: number, reason: string) {
+    return this.tightenStopAtPrice(positionId, stopPrice, reason);
+  }
+
+  private async tightenStopAtPrice(
+    positionId: string,
+    stopPrice: number,
+    reason: string,
+    riskPrice?: DecimalString,
+  ) {
     return this.serializeProtection(positionId, async () => {
       if (!Number.isFinite(stopPrice) || stopPrice <= 0) return { ok: false as const, changed: false as const, reason: "收紧止损价格无效" };
       const stored = await this.dependencies.store.getPosition(positionId);
@@ -471,7 +590,9 @@ export class MainnetLiveExecutionAdapter implements ExecutionAdapter {
         return { ok: true as const, changed: false as const, reason: "持仓不存在、已关闭或正在退出" };
       }
       if (!stored.tickSize) return { ok: false as const, changed: false as const, reason: `${stored.symbol} 缺少持久化 tickSize` };
-      const [position] = await this.refreshPositions([stored]);
+      const position = riskPrice === undefined
+        ? (await this.refreshPositions([stored]))[0]
+        : { ...stored, markPrice: riskPrice };
       const normalized = normalizeDirectionalPrice(String(stopPrice), position.tickSize!, position.side);
       const tighter = position.side === "LONG"
         ? compareDecimals(normalized, position.stopPrice) > 0
@@ -674,6 +795,7 @@ export class MainnetLiveExecutionAdapter implements ExecutionAdapter {
         liquidationPriceSource: "EXCHANGE",
       });
       if (!updated) throw new Error(`${position.symbol} 持仓更新失败`);
+      this.rememberConfirmedPosition(updated);
       refreshed.push(updated);
     }
     return refreshed;

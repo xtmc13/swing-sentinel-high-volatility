@@ -232,6 +232,7 @@ function setup(options: {
   fetch?: typeof fetch;
   maxStreamsPerConnection?: number;
   candleService?: FakeCandleService;
+  onRiskPrice?: (symbol: string, price: number, eventTime: number, sourceGeneration: number) => void;
 } = {}) {
   const sockets: FakeWebSocket[] = [];
   const candles = options.candleService ?? new FakeCandleService();
@@ -254,6 +255,7 @@ function setup(options: {
     maxStreamsPerConnection: options.maxStreamsPerConnection ?? 3,
     reconnectDelayMs: 1000,
     restPollIntervalMs: 0,
+    onRiskPrice: options.onRiskPrice,
   });
   monitors.push(monitor);
   monitor.start(options.symbols ?? ["BTCUSDT"]);
@@ -297,6 +299,26 @@ describe("WebSocket 快速风险监测", () => {
       "wss://fstream.binance.com/public/stream?streams=btcusdt@bookTicker",
       "wss://fstream.binance.com/market/stream?streams=ethusdt@aggTrade/ethusdt@markPrice@1s",
       "wss://fstream.binance.com/public/stream?streams=ethusdt@bookTicker",
+    ]);
+  });
+
+  it("Task 7 将成交、标记价和盘口中间价转发为同代际风险事件", async () => {
+    const events: [string, number, number, number][] = [];
+    const { sockets } = setup({
+      onRiskPrice: (...event) => { events.push(event); },
+    });
+    sockets.forEach((socket) => socket.open());
+
+    sockets[0].message(tradeEvent("BTCUSDT", 100, NOW - 5, NOW - 4, "100.25"));
+    sockets[0].message(markEvent("BTCUSDT", NOW - 3));
+    sockets[1].message(bookEvent("BTCUSDT", 1, NOW - 2));
+    sockets[1].message(bookEvent("BTCUSDT", 2, NOW - 1, { bid: "102", ask: "101" }));
+
+    await vi.waitFor(() => expect(events).toHaveLength(3));
+    expect(events).toEqual([
+      ["BTCUSDT", 100.25, NOW - 4, 0],
+      ["BTCUSDT", 100, NOW - 3, 0],
+      ["BTCUSDT", 100, NOW - 2, 0],
     ]);
   });
 

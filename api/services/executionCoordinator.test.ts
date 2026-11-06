@@ -440,6 +440,38 @@ describe("ExecutionCoordinator", () => {
     expect(paper.close).toHaveBeenCalledTimes(1);
   });
 
+  it("实时价格只进入轻量风险路径且拒绝陈旧数据源代际", async () => {
+    const onRiskPrice = vi.fn(async () => undefined);
+    const live = adapter({ onRiskPrice });
+    const h = setup({ live, settings: { executionMode: "LIVE_MAINNET" } });
+
+    await h.coordinator.onRiskPrice("BTCUSDT", 103, 1_800_000_001_000, 0);
+    await h.coordinator.onRiskPrice("BTCUSDT", 103, 1_800_000_001_000, 1);
+
+    expect(onRiskPrice).toHaveBeenCalledTimes(1);
+    expect(onRiskPrice).toHaveBeenCalledWith("BTCUSDT", 103, 1_800_000_001_000, 0);
+    expect(live.manage).not.toHaveBeenCalled();
+    expect(live.account).not.toHaveBeenCalled();
+    expect(live.positions).not.toHaveBeenCalled();
+  });
+
+  it("相关K线收盘立即用本地持仓重估衰竭且重复收盘不重复退出", async () => {
+    const protectedPosition = { ...position, strategyType: "MOMENTUM" as const, breakoutPrice: 99 };
+    const localPositions = vi.fn(async () => [protectedPosition]);
+    const paper = adapter({
+      localPositions,
+      positions: vi.fn(async () => { throw new Error("不得读取完整持仓"); }),
+    });
+    const h = setup({ paper, protection: "EXIT_CANDIDATE", structureBreak: true });
+
+    await h.coordinator.onClosedCandle("BTCUSDT", "15m", 1_800_000_000_999, 0);
+    await h.coordinator.onClosedCandle("BTCUSDT", "15m", 1_800_000_000_999, 0);
+
+    expect(localPositions).toHaveBeenCalledTimes(1);
+    expect(paper.close).toHaveBeenCalledTimes(1);
+    expect(paper.manage).not.toHaveBeenCalled();
+  });
+
   it("两个 coordinator 竞争同一退出时只有一个能提交 close", async () => {
     const failed: PositionView = {
       ...position,

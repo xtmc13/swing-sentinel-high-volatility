@@ -963,6 +963,18 @@ describe("fill-driven live order state machine", () => {
     expect(gateway.placed.filter((order) => order.type === "MARKET" && order.reduceOnly)).toHaveLength(2);
   });
 
+  it("serializes concurrent close decisions into one deterministic reduce order", async () => {
+    const { store, gateway, machine } = setup();
+    entry(store, "1");
+    await machine.submit("entry-1");
+    await machine.handleFill("entry-1", fill(), seed);
+
+    await Promise.all(Array.from({ length: 12 }, () => machine.closePosition(seed.id)));
+
+    expect(gateway.placed.filter((order) => order.type === "MARKET" && order.reduceOnly)).toHaveLength(1);
+    expect((await store.listOrders()).filter((order) => order.type === "MARKET")).toHaveLength(1);
+  });
+
   it("duplicate workers cannot submit the same persisted order twice", async () => {
     const { store, gateway } = setup();
     entry(store);

@@ -185,6 +185,7 @@ export function calculatePerformance(trades: TradeRow[], initialEquity = 100000)
 
 export interface PaperMarket {
   readonly sourceGeneration: number;
+  readonly dataSource?: "MAINNET" | "TESTNET";
   getMarketSnapshot(symbol: string): Promise<MarketSnapshot>;
   getSymbolMeta(symbol: string): ReturnType<typeof binance.getSymbolMeta>;
   getMarkets(settings: TradingSettings): Promise<Market[]>;
@@ -241,6 +242,8 @@ export function createPaperService(dependencies: PaperServiceDependencies = {}) 
   }
 
   const fundingCheckedAt = new Map<string, number>();
+  const riskSnapshots = new Map<string, { sourceGeneration: number; snapshot: MarketSnapshot }>();
+  const riskTails = new Map<string, Promise<void>>();
 
   async function settlePositionFunding(row: PositionRow, snapshot: MarketSnapshot) {
     if (!market.getFundingRates || !snapshot.quality.valid) return;
@@ -442,6 +445,16 @@ export function createPaperService(dependencies: PaperServiceDependencies = {}) 
     return { ok: false as const, reason: "持仓或行情持续变化，请重新提交开仓信号" };
   }
 
+  async function snapshotForClose(symbol: string): Promise<MarketSnapshot> {
+    const settings = await getSettings();
+    const cached = riskSnapshots.get(symbol);
+    if (cached?.sourceGeneration === market.sourceGeneration) {
+      const current = revalidateSnapshot(cached.snapshot, settings, now());
+      if (current.quality.valid) return current;
+    }
+    return market.getMarketSnapshot(symbol);
+  }
+
   async function closePaperPosition(positionId: string, reason = "人工平仓") {
     await ensureInitialized();
     const db = dbFor();
@@ -449,7 +462,7 @@ export function createPaperService(dependencies: PaperServiceDependencies = {}) 
     if (!preflightRow || preflightRow.status !== "OPEN") {
       return { ok: false as const, reason: "持仓不存在或已关闭", unsettled: false as const, alreadyClosed: true as const, pnl: undefined };
     }
-    const snapshot = await market.getMarketSnapshot(preflightRow.symbol);
+    const snapshot = await snapshotForClose(preflightRow.symbol);
     const result = await db.transaction(async (tx) => {
       const account = (await tx.select().from(simulationAccounts)
         .where(eq(simulationAccounts.id, 1)).limit(1).for("update"))[0];
@@ -543,6 +556,111 @@ export function createPaperService(dependencies: PaperServiceDependencies = {}) 
     };
   }
 
+  async function serializeRisk<T>(key: string, operation: () => Promise<T>): Promise<T> {
+    const previous = riskTails.get(key) ?? Promise.resolve();
+    let release!: () => void;
+    const tail = new Promise<void>((resolve) => { release = resolve; });
+    riskTails.set(key, tail);
+    await previous;
+    try {
+      return await operation();
+    } finally {
+      release();
+      if (riskTails.get(key) === tail) riskTails.delete(key);
+    }
+  }
+
+  async function manageRowAtSnapshot(
+    row: PositionRow,
+    snapshot: MarketSnapshot,
+    settings: TradingSettings,
+    dailyLossLocked: boolean,
+  ): Promise<void> {
+    if (!snapshot.quality.valid) return;
+    const db = dbFor();
+    const state = (await db.select().from(volatilityStates).where(eq(volatilityStates.symbol, row.symbol)).limit(1))[0];
+    const mode: VolatilityMode = state?.mode === "HIGH" || state?.mode === "EXTREME" ? state.mode : "NORMAL";
+    const managed = managePositionPrice({
+      side: row.side as Side,
+      entryPrice: row.entryPrice,
+      stopPrice: row.stopPrice,
+      targetPrice: row.targetPrice,
+      liquidationPrice: row.liquidationPrice,
+      price: snapshot.markPrice,
+      initialRisk: row.initialRisk,
+      maxFavorableR: row.maxFavorableR,
+      mode,
+      dailyLossLocked,
+      timedOut: now() - row.openedAt.getTime() > 72 * 60 * 60_000,
+      takerFeeBps: settings.takerFeeBps,
+      slippageBps: settings.slippageBps,
+    });
+    if (managed.stopPrice !== row.stopPrice || managed.maxFavorableR !== row.maxFavorableR) {
+      await db.transaction(async (tx) => {
+        const current = (await tx.select().from(positions).where(eq(positions.id, row.id)).limit(1).for("update"))[0];
+        if (!current || current.status !== "OPEN") return;
+        const stopPrice = current.side === "LONG"
+          ? Math.max(current.stopPrice, managed.stopPrice)
+          : Math.min(current.stopPrice, managed.stopPrice);
+        await tx.update(positions).set({
+          stopPrice,
+          maxFavorableR: Math.max(current.maxFavorableR, managed.maxFavorableR),
+        }).where(and(eq(positions.id, current.id), eq(positions.status, "OPEN")));
+      });
+    }
+    if (managed.action === "CLOSE" && managed.reason) await closePaperPosition(row.id, managed.reason);
+  }
+
+  async function onRiskPrice(symbol: string, price: number, eventTime: number, sourceGeneration: number): Promise<void> {
+    const settings = await getSettings();
+    const snapshot = createMarketSnapshot({
+      source: market.dataSource ?? "MAINNET",
+      symbol,
+      bid: price,
+      ask: price,
+      markPrice: price,
+      bookTime: eventTime,
+      markTime: eventTime,
+    }, now(), settings.bookStaleSeconds * 1000, settings.candleStaleSeconds * 1000);
+    if (sourceGeneration !== market.sourceGeneration || !snapshot.quality.valid) return;
+    const previous = riskSnapshots.get(symbol);
+    if (previous && Math.max(previous.snapshot.bookTime, previous.snapshot.markTime) > eventTime) return;
+    riskSnapshots.set(symbol, { sourceGeneration, snapshot });
+    const db = dbFor();
+    const rows = await db.select().from(positions).where(and(eq(positions.status, "OPEN"), eq(positions.symbol, symbol)));
+    for (const row of rows) {
+      await serializeRisk(`${row.symbol}:${row.side}`, async () => {
+        if (sourceGeneration !== market.sourceGeneration || riskSnapshots.get(symbol)?.snapshot !== snapshot) return;
+        const current = (await db.select().from(positions).where(eq(positions.id, row.id)).limit(1))[0];
+        if (!current || current.status !== "OPEN" || current.exitPending) return;
+        try {
+          await manageRowAtSnapshot(current, snapshot, settings, false);
+        } catch (error) {
+          const latest = (await db.select().from(positions).where(eq(positions.id, row.id)).limit(1))[0];
+          if (latest?.status !== "CLOSED") throw error;
+        }
+      });
+    }
+  }
+
+  async function localPositions(): Promise<PositionView[]> {
+    const settings = await getSettings();
+    const db = dbFor();
+    const rows = await db.select().from(positions).where(eq(positions.status, "OPEN"));
+    return Promise.all(rows.map(async (row) => {
+      const cached = riskSnapshots.get(row.symbol);
+      if (cached?.sourceGeneration === market.sourceGeneration) {
+        const current = revalidateSnapshot(cached.snapshot, settings, now());
+        if (current.quality.valid) return toPositionView(row, undefined, current);
+      }
+      try {
+        return toPositionView(row, undefined, await market.getMarketSnapshot(row.symbol));
+      } catch {
+        return toPositionView(row);
+      }
+    }));
+  }
+
   async function manageOpenPositions() {
     const settings = await getSettings();
     const db = dbFor();
@@ -582,38 +700,7 @@ export function createPaperService(dependencies: PaperServiceDependencies = {}) 
     const dailyLocked = dailyBaseline.dailyLocked;
     for (const row of rows) {
       const snapshot = snapshots.get(row.symbol);
-      if (!snapshot?.quality.valid) continue;
-      const state = (await db.select().from(volatilityStates).where(eq(volatilityStates.symbol, row.symbol)).limit(1))[0];
-      const mode: VolatilityMode = state?.mode === "HIGH" || state?.mode === "EXTREME" ? state.mode : "NORMAL";
-      const managed = managePositionPrice({
-        side: row.side as Side,
-        entryPrice: row.entryPrice,
-        stopPrice: row.stopPrice,
-        targetPrice: row.targetPrice,
-        liquidationPrice: row.liquidationPrice,
-        price: snapshot.markPrice,
-        initialRisk: row.initialRisk,
-        maxFavorableR: row.maxFavorableR,
-        mode,
-        dailyLossLocked: dailyLocked,
-        timedOut: now() - row.openedAt.getTime() > 72 * 60 * 60_000,
-        takerFeeBps: settings.takerFeeBps,
-        slippageBps: settings.slippageBps,
-      });
-      if (managed.stopPrice !== row.stopPrice || managed.maxFavorableR !== row.maxFavorableR) {
-        await db.transaction(async (tx) => {
-          const current = (await tx.select().from(positions).where(eq(positions.id, row.id)).limit(1).for("update"))[0];
-          if (!current || current.status !== "OPEN") return;
-          const stopPrice = current.side === "LONG"
-            ? Math.max(current.stopPrice, managed.stopPrice)
-            : Math.min(current.stopPrice, managed.stopPrice);
-          await tx.update(positions).set({
-            stopPrice,
-            maxFavorableR: Math.max(current.maxFavorableR, managed.maxFavorableR),
-          }).where(and(eq(positions.id, current.id), eq(positions.status, "OPEN")));
-        });
-      }
-      if (managed.action === "CLOSE" && managed.reason) await closePaperPosition(row.id, managed.reason);
+      if (snapshot) await manageRowAtSnapshot(row, snapshot, settings, dailyLocked);
     }
   }
 
@@ -683,7 +770,16 @@ export function createPaperService(dependencies: PaperServiceDependencies = {}) 
     return { ok: unsettled.length === 0, paused: true, settled, unsettled };
   }
 
-  return { openPaperPosition, closePaperPosition, tightenPaperPositionStop, manageOpenPositions, emergencyStop, resetPaperSimulation };
+  return {
+    openPaperPosition,
+    closePaperPosition,
+    tightenPaperPositionStop,
+    manageOpenPositions,
+    onRiskPrice,
+    localPositions,
+    emergencyStop,
+    resetPaperSimulation,
+  };
 }
 
 const defaultService = createPaperService();
@@ -692,5 +788,7 @@ export const openPaperPosition = defaultService.openPaperPosition;
 export const closePaperPosition = defaultService.closePaperPosition;
 export const tightenPaperPositionStop = defaultService.tightenPaperPositionStop;
 export const manageOpenPositions = defaultService.manageOpenPositions;
+export const onPaperRiskPrice = defaultService.onRiskPrice;
+export const getLocalPaperPositions = defaultService.localPositions;
 export const emergencyStop = defaultService.emergencyStop;
 export const resetPaperSimulation = defaultService.resetPaperSimulation;

@@ -196,7 +196,10 @@ export class TradingEngine {
             ...(dependencies.openPaperPosition ? { open: dependencies.openPaperPosition } : {}),
             ...(dependencies.manageOpenPositions ? { manage: dependencies.manageOpenPositions } : {}),
             ...(dependencies.getAccountSnapshot ? { account: dependencies.getAccountSnapshot } : {}),
-            ...(dependencies.getOpenPositions ? { positions: dependencies.getOpenPositions } : {}),
+            ...(dependencies.getOpenPositions ? {
+              positions: dependencies.getOpenPositions,
+              localPositions: dependencies.getOpenPositions,
+            } : {}),
           },
         })
       : executionCoordinator);
@@ -209,6 +212,9 @@ export class TradingEngine {
         client: market,
         now,
         candleService: candles as CandleService,
+        onRiskPrice: (symbol, price, eventTime, sourceGeneration) => (
+          coordinator.onRiskPrice(symbol, price, eventTime, sourceGeneration)
+        ),
       }),
       getSettings: dependencies.getSettings ?? getSettings,
       getOpenPositions: () => coordinator.positions(),
@@ -511,7 +517,7 @@ export class TradingEngine {
   }
 
   private async receiveClosedCandle(update: CandleUpdate): Promise<void> {
-    if (update.interval !== "5m" || !update.closed || update.candle.closeTime > this.deps.now()) return;
+    if (!update.closed || update.candle.closeTime > this.deps.now()) return;
     let health: ReturnType<CandleProvider["getHealth"]>;
     try {
       health = this.deps.candles.getHealth(update.symbol);
@@ -519,6 +525,14 @@ export class TradingEngine {
       return;
     }
     if (health.state !== "LIVE_STREAMING" || health.sourceGeneration !== this.marketGeneration) return;
+    try {
+      await this.executionCoordinator.onClosedCandle?.(
+        update.symbol, update.interval, update.candle.closeTime, health.sourceGeneration,
+      );
+    } catch (error) {
+      log.error("closed-candle protection failed", { symbol: update.symbol, error: String(error) });
+    }
+    if (update.interval !== "5m") return;
     const closeKey = `${health.sourceGeneration}:${update.symbol}:${update.candle.closeTime}`;
     if (this.swingCloseInFlight.has(closeKey) || this.processedSwingCloses.has(closeKey)) return;
     this.swingCloseInFlight.add(closeKey);

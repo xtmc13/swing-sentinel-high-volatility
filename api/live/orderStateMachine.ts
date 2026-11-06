@@ -466,6 +466,7 @@ export interface OrderStateMachineOptions {
   assertCurrentAdmission?: AssertCurrentLiveAdmission;
   assertOrderAdmission?: (order: LiveOrder) => Promise<void>;
   accountMode?: OrderWireAccountMode;
+  onPosition?: (position: LivePosition | null) => void;
 }
 
 export async function serializeLivePositionOperation<T>(
@@ -499,6 +500,7 @@ export class OrderStateMachine {
   private readonly assertCurrentAdmission?: AssertCurrentLiveAdmission;
   private readonly assertOrderAdmission?: (order: LiveOrder) => Promise<void>;
   private readonly accountMode?: OrderWireAccountMode;
+  private readonly onPosition?: (position: LivePosition | null) => void;
 
   constructor(
     store: LiveOrderStore,
@@ -512,6 +514,7 @@ export class OrderStateMachine {
     this.assertCurrentAdmission = options.assertCurrentAdmission;
     this.assertOrderAdmission = options.assertOrderAdmission;
     this.accountMode = options.accountMode;
+    this.onPosition = options.onPosition;
   }
 
   async createOrder(order: LiveOrder): Promise<LiveOrder> {
@@ -625,6 +628,7 @@ export class OrderStateMachine {
       throw new Error("Fill positionSide mismatch");
     }
     const result = await this.store.applyFill(order.id, fill, seed);
+    if (result.inserted) this.onPosition?.(result.position);
     const unresolved: string[] = [];
     if (result.inserted && order.status === "CANCEL") {
       const issue = await this.invalidateReplacement(order);
@@ -890,8 +894,17 @@ export class OrderStateMachine {
 
   async closePosition(positionId: string): Promise<LiveOrder | null> {
     const position = await this.store.getPosition(positionId);
+    if (!position || position.status !== "OPEN") return null;
+    return this.serializePosition(positionId, () => this.closePositionWhenSerialized(positionId));
+  }
+
+  private async closePositionWhenSerialized(positionId: string): Promise<LiveOrder | null> {
+    const position = await this.store.getPosition(positionId);
     if (!position || position.status !== "OPEN" || compareDecimals(position.quantity, "0") <= 0) return null;
     this.assertPositionIdentity(position);
+    const pending = await this.store.updatePosition(positionId, { exitPending: true });
+    if (!pending) return null;
+    this.onPosition?.(pending);
     let clientOrderId = `close-${positionId}`;
     const reuse = async (id: string) => {
       const existing = await this.store.getOrder(id);
@@ -1161,7 +1174,7 @@ export class OrderStateMachine {
         && WORKING_STATUSES.has(order.status) && order.status !== "UNKNOWN");
       if (protectionInFlight) return;
       await this.alert(`${position.symbol} 交易所保护单失败：${error instanceof Error ? error.message : String(error)}`);
-      await this.closePosition(position.id);
+      await this.closePositionWhenSerialized(position.id);
     }
   }
 

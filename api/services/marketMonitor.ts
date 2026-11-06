@@ -7,6 +7,7 @@ import {
   type MarketSnapshot,
 } from "./binance";
 import { BinanceCooldownError } from "./binanceRequestBudget";
+import { log } from "../lib/logger";
 import {
   CandleService,
   type CandleHealth,
@@ -123,6 +124,7 @@ export interface MarketMonitorOptions {
   restPollIntervalMs?: number;
   bookStaleMs?: number;
   candleStaleMs?: number;
+  onRiskPrice?: (symbol: string, price: number, eventTime: number, sourceGeneration: number) => void | Promise<void>;
 }
 
 interface SymbolState {
@@ -177,6 +179,7 @@ export class MarketMonitor {
   private readonly restPollIntervalMs: number;
   private readonly bookStaleMs: number;
   private readonly candleStaleMs: number;
+  private readonly onRiskPrice?: MarketMonitorOptions["onRiskPrice"];
   private source: DataSource;
   private runSourceGeneration = 0;
   private generation = 0;
@@ -210,6 +213,7 @@ export class MarketMonitor {
     this.restPollIntervalMs = options.restPollIntervalMs ?? 15_000;
     this.bookStaleMs = options.bookStaleMs ?? 5000;
     this.candleStaleMs = options.candleStaleMs ?? 90_000;
+    this.onRiskPrice = options.onRiskPrice;
   }
 
   start(symbols: string[]) {
@@ -446,6 +450,23 @@ export class MarketMonitor {
     }
   }
 
+  private emitRiskPrice(state: SymbolState, price: number, eventTime: number) {
+    if (!this.onRiskPrice || !Number.isFinite(price) || price <= 0
+      || !Number.isSafeInteger(eventTime) || eventTime < 0) return;
+    try {
+      void Promise.resolve(this.onRiskPrice(state.symbol, price, eventTime, this.runSourceGeneration))
+        .catch((error) => log.error("risk price listener failed", {
+          symbol: state.symbol,
+          error: error instanceof Error ? error.message : String(error),
+        }));
+    } catch (error) {
+      log.error("risk price listener failed", {
+        symbol: state.symbol,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+
   private onAggregateTrade(state: SymbolState, data: StreamData, generation: number) {
     const aggregateTradeId = Number(data.a);
     const tradeTime = Number(data.T);
@@ -464,6 +485,7 @@ export class MarketMonitor {
 
     this.recordMessage(state, eventTime);
     state.lastTradeAt = tradeTime;
+    this.emitRiskPrice(state, price, eventTime);
     const trade: AggregateTradeInput = {
       source: this.source,
       sourceGeneration: this.runSourceGeneration,
@@ -518,23 +540,28 @@ export class MarketMonitor {
   }
 
   private onBook(state: SymbolState, data: StreamData, eventTime: number) {
+    const bid = Number(data.b);
+    const ask = Number(data.a);
     this.updateSnapshot(state, {
-      bid: Number(data.b),
-      ask: Number(data.a),
+      bid,
+      ask,
       bookTime: eventTime,
       markPrice: state.snapshot?.markPrice ?? Number.NaN,
       markTime: state.snapshot?.markTime ?? Number.NaN,
     });
+    if (bid > 0 && ask >= bid) this.emitRiskPrice(state, (bid + ask) / 2, eventTime);
   }
 
   private onMark(state: SymbolState, data: StreamData, eventTime: number) {
+    const markPrice = Number(data.p);
     this.updateSnapshot(state, {
       bid: state.snapshot?.bid ?? Number.NaN,
       ask: state.snapshot?.ask ?? Number.NaN,
       bookTime: state.snapshot?.bookTime ?? Number.NaN,
-      markPrice: Number(data.p),
+      markPrice,
       markTime: eventTime,
     });
+    this.emitRiskPrice(state, markPrice, eventTime);
   }
 
   private updateSnapshot(

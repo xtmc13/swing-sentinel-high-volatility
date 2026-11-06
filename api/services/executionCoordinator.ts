@@ -24,7 +24,9 @@ import {
   emergencyStop,
   getAccountSnapshot,
   getAccountSnapshotWithPositions,
+  getLocalPaperPositions,
   manageOpenPositions,
+  onPaperRiskPrice,
   openPaperPosition,
   tightenPaperPositionStop,
 } from "./paper";
@@ -82,6 +84,8 @@ export interface ExecutionAdapter {
   emergency(): Promise<EmergencyExecutionResult>;
   account(): Promise<AccountSnapshot>;
   positions(): Promise<PositionView[]>;
+  localPositions?(): Promise<PositionView[]>;
+  onRiskPrice?(symbol: string, price: number, eventTime: number, sourceGeneration: number): Promise<void>;
   snapshot(): Promise<ExecutionSnapshot>;
 }
 
@@ -137,6 +141,8 @@ export const paperExecutionAdapter: ExecutionAdapter = {
   emergency: emergencyStop,
   account: getAccountSnapshot,
   positions: async () => (await getAccountSnapshotWithPositions()).positions,
+  localPositions: getLocalPaperPositions,
+  onRiskPrice: onPaperRiskPrice,
   snapshot: getAccountSnapshotWithPositions,
 };
 
@@ -188,6 +194,7 @@ export class ExecutionCoordinator {
   private openSwitchTail: Promise<void> = Promise.resolve();
   private lastMomentumFrame: MomentumFeatureFrame | null = null;
   private readonly exhaustionEvents = new Set<string>();
+  private readonly protectionCloseEvents = new Set<string>();
 
   constructor(dependencies: ExecutionCoordinatorDependencies = {}) {
     this.dependencies = dependencies;
@@ -253,6 +260,28 @@ export class ExecutionCoordinator {
   async receiveMomentumFrame(frame: MomentumFeatureFrame) {
     await this.observeMomentumFrame(frame);
     await this.manageMomentumExits();
+  }
+
+  async onRiskPrice(symbol: string, price: number, eventTime: number, sourceGeneration: number): Promise<void> {
+    const normalized = symbol.toUpperCase();
+    const settings = await this.settings();
+    if (!Number.isFinite(price) || price <= 0 || !Number.isSafeInteger(eventTime) || eventTime < 0
+      || eventTime > this.now() || this.now() - eventTime > settings.bookStaleSeconds * 1000
+      || sourceGeneration !== (this.dependencies.market?.sourceGeneration ?? 0)) return;
+    const adapter = await this.adapter(settings);
+    await adapter.onRiskPrice?.(normalized, price, eventTime, sourceGeneration);
+  }
+
+  async onClosedCandle(symbol: string, interval: string, closeTime: number, sourceGeneration: number): Promise<void> {
+    if (!["15m", "1h", "4h"].includes(interval) || !Number.isSafeInteger(closeTime) || closeTime < 0
+      || closeTime > this.now() || sourceGeneration !== (this.dependencies.market?.sourceGeneration ?? 0)) return;
+    const eventKey = `${sourceGeneration}:${symbol.toUpperCase()}:${interval}:${closeTime}`;
+    if (this.protectionCloseEvents.has(eventKey)) return;
+    this.protectionCloseEvents.add(eventKey);
+    if (this.protectionCloseEvents.size > 2_000) {
+      this.protectionCloseEvents.delete(this.protectionCloseEvents.values().next().value!);
+    }
+    await this.manageMomentumProtection(symbol.toUpperCase(), true);
   }
 
   async open(opportunity: Opportunity, executionHealthy?: () => boolean): Promise<OpenExecutionResult> {
@@ -381,7 +410,7 @@ export class ExecutionCoordinator {
   async manageMomentumExits(): Promise<void> {
     const settings = await this.settings();
     const adapter = await this.adapter(settings);
-    const openPositions = await adapter.positions();
+    const openPositions = await (adapter.localPositions?.() ?? adapter.positions());
     for (const position of openPositions) {
       if (position.strategyType !== "MOMENTUM" || position.breakoutPrice === undefined
         || !position.valuationValid) continue;
@@ -404,13 +433,16 @@ export class ExecutionCoordinator {
     }
   }
 
-  async manageMomentumProtection(): Promise<void> {
+  async manageMomentumProtection(symbol?: string, localOnly = false): Promise<void> {
     const market = this.dependencies.market;
     const candles = this.dependencies.candles ?? candleService;
     if (!market) return;
     const settings = await this.settings();
     const adapter = await this.adapter(settings);
-    const openPositions = await adapter.positions();
+    const openPositions = (await (localOnly
+      ? adapter.localPositions?.() ?? adapter.positions()
+      : adapter.positions()))
+      .filter((position) => symbol === undefined || position.symbol === symbol);
     const evaluate = this.dependencies.evaluateExhaustion ?? evaluateMomentumExhaustion;
     const writeEvent = this.dependencies.recordEvent ?? addEvent;
     const record: typeof writeEvent = async (...args) => {

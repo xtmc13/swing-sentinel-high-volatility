@@ -444,6 +444,25 @@ async function seedMomentumVolatilityBaseline(engine: ReturnType<typeof createTr
   });
 }
 
+describe("Task 7 实时衰竭事件接入", () => {
+  it("相关本地收盘立即转发给 ExecutionCoordinator", async () => {
+    const onClosedCandle = vi.fn(async () => undefined);
+    const h = harness({
+      dependencies: {
+        executionCoordinator: { onClosedCandle } as never,
+      },
+    });
+    const update = {
+      ...swingUpdate(true, START - 1000, "15m"),
+      sourceGeneration: 0,
+    };
+
+    await h.candles.emit(update);
+
+    expect(onClosedCandle).toHaveBeenCalledWith("BTCUSDT", "15m", START - 1000, 0);
+  });
+});
+
 function swingUpdate(closed: boolean, closeTime = START - 1000, interval: CandleInterval = "5m"): CandleUpdate {
   return {
     symbol: "BTCUSDT",

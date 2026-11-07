@@ -99,6 +99,8 @@ interface SymbolRuntime {
   recoveryCount: number;
   transition: number;
   retryNotBefore: number;
+  recoveryFrom: number | null;
+  overflowRecovery: boolean;
   unverifiedInitial: Map<CandleInterval, Set<number>>;
   queue: Promise<void>;
   pending: Set<Promise<void>>;
@@ -183,6 +185,8 @@ export class CandleService {
       recoveryCount: 0,
       transition: 0,
       retryNotBefore: 0,
+      recoveryFrom: null,
+      overflowRecovery: false,
       unverifiedInitial: new Map(),
       queue: Promise.resolve(),
       pending: new Set(),
@@ -310,11 +314,24 @@ export class CandleService {
     }
   }
 
+  private retainRecoveryFrom(runtime: SymbolRuntime, from: number): void {
+    runtime.recoveryFrom = Math.min(runtime.recoveryFrom ?? from, from);
+  }
+
   private bufferTrade(runtime: SymbolRuntime, trade: AggregateTradeInput): void {
     if (runtime.buffered.length >= this.maxBufferedTrades) {
-      runtime.buffered.shift();
-      runtime.errorReason = "Recovery buffer limit reached; closed bars require authoritative REST repair";
-      runtime.retryNotBefore = Math.min(runtime.retryNotBefore, this.now());
+      const dropped = runtime.buffered.shift()!;
+      runtime.overflowRecovery = true;
+      runtime.errorReason = "Recovery buffer limit reached; forming and closed bars require authoritative REST repair";
+      runtime.retryNotBefore = Math.max(runtime.retryNotBefore, this.now());
+      const affected = [dropped.tradeTime, ...[...runtime.forming.values()].map(openTime)];
+      this.retainRecoveryFrom(runtime, Math.min(...affected));
+      for (const interval of INTERVALS) {
+        const markers = runtime.unverifiedInitial.get(interval) ?? new Set<number>();
+        markers.add(Math.floor(this.now() / INTERVAL_MS[interval]) * INTERVAL_MS[interval]);
+        markers.add(Math.floor(dropped.tradeTime / INTERVAL_MS[interval]) * INTERVAL_MS[interval]);
+        runtime.unverifiedInitial.set(interval, markers);
+      }
     }
     runtime.buffered.push({ ...trade });
   }
@@ -380,6 +397,7 @@ export class CandleService {
     runtime.recoveryCount += 1;
     const transition = ++runtime.transition;
     const from = runtime.lastClosedTime === null ? null : runtime.lastClosedTime + 1;
+    if (from !== null) this.retainRecoveryFrom(runtime, from);
     await this.enqueue(runtime, () => this.restore(runtime, from, false, transition));
   }
 
@@ -464,6 +482,7 @@ export class CandleService {
           runtime.errorReason = error.message;
           runtime.retryNotBefore = 0;
           runtime.recoveryCount += 1;
+          this.retainRecoveryFrom(runtime, startTime);
           const transition = ++runtime.transition;
           await this.restore(runtime, startTime, false, transition);
           return;
@@ -570,6 +589,7 @@ export class CandleService {
     runtime.errorReason = reason;
     runtime.retryNotBefore = 0;
     runtime.recoveryCount += 1;
+    this.retainRecoveryFrom(runtime, from);
     const transition = ++runtime.transition;
     await this.restore(runtime, from, false, transition);
   }
@@ -579,7 +599,7 @@ export class CandleService {
     runtime.retryNotBefore = this.now() + this.recoveryBackoffMs;
     runtime.recoveryCount += 1;
     const transition = ++runtime.transition;
-    const from = runtime.lastClosedTime === null ? null : runtime.lastClosedTime + 1;
+    const from = runtime.recoveryFrom ?? (runtime.lastClosedTime === null ? null : runtime.lastClosedTime + 1);
     await this.enqueue(runtime, () => this.restore(runtime, from, false, transition));
   }
 
@@ -611,6 +631,7 @@ export class CandleService {
       runtime.errorReason = "Initial forming candle requires exact closed-bar REST parity";
       runtime.retryNotBefore = 0;
       runtime.recoveryCount += 1;
+      this.retainRecoveryFrom(runtime, from);
       const transition = ++runtime.transition;
       for (const update of due) runtime.forming.delete(update.interval);
       await this.restore(runtime, from, false, transition);
@@ -634,6 +655,7 @@ export class CandleService {
       runtime.state = "RECOVERING";
       runtime.errorReason = "Candle gap requires controlled REST recovery";
       runtime.recoveryCount += 1;
+      this.retainRecoveryFrom(runtime, recoveryFrom);
       const transition = ++runtime.transition;
       await this.repository.saveCursorAndBars(runtime.source, runtime.symbol, {
         ...this.cursor(runtime, "RECOVERING"),
@@ -814,10 +836,12 @@ export class CandleService {
       }
 
       runtime.closed = nextClosed;
-      if (initial) {
+      if (initial || runtime.overflowRecovery) {
         runtime.aggregator = new CandleAggregator(runtime.source, runtime.sourceGeneration);
         runtime.forming.clear();
         runtime.lastTrade = null;
+        if (runtime.overflowRecovery) runtime.buffered = [];
+        runtime.overflowRecovery = false;
       }
       this.updateLastClosed(runtime);
       for (const interval of INTERVALS) {
@@ -884,6 +908,7 @@ export class CandleService {
       if (verificationFrom !== null) {
         runtime.retryNotBefore = 0;
         runtime.recoveryCount += 1;
+        this.retainRecoveryFrom(runtime, verificationFrom);
         const nextTransition = ++runtime.transition;
         await this.restore(runtime, verificationFrom, false, nextTransition);
         return;
@@ -891,17 +916,15 @@ export class CandleService {
       if (runtime.buffered.length > 0) {
         runtime.state = "RECOVERING";
         runtime.errorReason = "New trades arrived during recovery; replay continues";
+        const replayFrom = runtime.lastClosedTime === null ? null : runtime.lastClosedTime + 1;
+        if (replayFrom !== null) this.retainRecoveryFrom(runtime, replayFrom);
         const nextTransition = ++runtime.transition;
-        await this.restore(
-          runtime,
-          runtime.lastClosedTime === null ? null : runtime.lastClosedTime + 1,
-          false,
-          nextTransition,
-        );
+        await this.restore(runtime, replayFrom, false, nextTransition);
         return;
       }
       runtime.state = "LIVE_STREAMING";
       runtime.errorReason = null;
+      runtime.recoveryFrom = null;
     } catch (error) {
       if (replayStarted && !prefixCommitted) runtime.lastTrade = replayLastTrade;
       if (this.transitionCurrent(runtime, transition)) await this.fail(runtime, error);

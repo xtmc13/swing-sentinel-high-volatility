@@ -55,6 +55,7 @@ class MemoryCandleRepository implements CandleRepository {
   cursorWrites = 0;
   saveAttempts = 0;
   saveFailures = 0;
+  readonly savedUpdates: CandleUpdate[] = [];
   saveGate: Promise<void> | null = null;
   saveWaiting = false;
 
@@ -92,6 +93,7 @@ class MemoryCandleRepository implements CandleRepository {
     }
     this.cursorWrites += 1;
     this.cursors.set(`${source}:${symbol}`, clone(cursor));
+    this.savedUpdates.push(...clone(bars));
     await this.writeBars(source, symbol, bars);
   }
 
@@ -121,6 +123,10 @@ class FakeRestClient implements CandleRestClient {
     this.calls.push({ symbol, interval, startTime, endTime, limit });
     return clone(await this.handler(symbol, interval, startTime, endTime, limit));
   }
+}
+
+function candleOpenTime(candle: Candle): number {
+  return candle.time * 1000;
 }
 
 function candle(openTime: number, interval: CandleInterval, price = 100, volume = 1): Candle {
@@ -996,5 +1002,103 @@ describe("CandleService final review regressions", () => {
     await service.start(["BTCUSDT", "SOLUSDT"], 7);
     expect(service.getHealth("ETHUSDT").state).toBe("STOPPED");
     expect(client.calls.length).toBe(callsBeforeRemoval);
+  });
+
+  it("never persists or emits a mid-forming overflow suffix as an authoritative close", async () => {
+    const { service, client, repository } = setup({ maxBufferedTrades: 2, closeCheckIntervalMs: 5 });
+    await service.start(["BTCUSDT"], 7);
+    const closed = vi.fn();
+    service.onClosed(closed);
+    await service.ingest(trade({ aggregateTradeId: 4000, price: 500, quantity: 9 }));
+    const gate = deferred();
+    const original = client.handler;
+    let blocked = true;
+    client.handler = async (...args) => {
+      if (blocked) await gate.promise;
+      return original(...args);
+    };
+
+    const recovering = service.handleReconnect("BTCUSDT");
+    for (let index = 1; index <= 3; index += 1) {
+      await service.ingest(trade({
+        aggregateTradeId: 4000 + index,
+        tradeTime: trade().tradeTime + index * 1000,
+        eventTime: trade().eventTime + index * 1000,
+        price: 500 + index,
+        quantity: 1,
+      }));
+    }
+    blocked = false;
+    gate.resolve();
+    await recovering;
+    expect(service.getFormingCandle("BTCUSDT", "5m")).toBeNull();
+    now += 300_000;
+    await service.ingest(trade({
+      aggregateTradeId: 4004,
+      tradeTime: trade().tradeTime + 300_000,
+      eventTime: trade().eventTime + 300_000,
+    }));
+
+    const overflowOpen = trade().tradeTime;
+    expect(repository.savedUpdates.filter(update => update.interval === "5m"
+      && candleOpenTime(update.candle) === overflowOpen && update.candle.volume >= 9)).toEqual([]);
+    expect(closed.mock.calls.filter(([update]) => update.interval === "5m"
+      && candleOpenTime(update.candle) === overflowOpen && update.candle.volume >= 9)).toEqual([]);
+  });
+
+  it("retains the original targeted repair range across a failed scheduled retry", async () => {
+    vi.useFakeTimers();
+    const { service, client } = setup({ closeCheckIntervalMs: 10 });
+    await service.start(["BTCUSDT"], 7);
+    const target = T0 + 12 * 3_600_000 - 120_000;
+    const original = client.handler;
+    let attempts = 0;
+    client.handler = async (...args) => {
+      if (args[1] === "1m") {
+        attempts += 1;
+        const rows = await original(...args);
+        if (attempts <= 2) return rows.map(bar => candleOpenTime(bar) === target ? { ...bar, high: 999 } : bar);
+        if (attempts === 3) throw new Error("targeted repair verification failed");
+        return rows;
+      }
+      return original(...args);
+    };
+
+    await expect(service.reconcile("BTCUSDT", "1m", target, T0 + 12 * 3_600_000 - 1))
+      .rejects.toThrow(/targeted repair verification failed/);
+    const callsAfterFailure = client.calls.length;
+    now += 5_000;
+    await vi.advanceTimersByTimeAsync(20);
+
+    expect(service.getHealth("BTCUSDT").state).toBe("LIVE_STREAMING");
+    expect(client.calls.slice(callsAfterFailure).some(call => call.interval === "1m" && call.startTime === target)).toBe(true);
+  });
+
+  it("never shortens an existing recovery cooldown when the buffer overflows", async () => {
+    vi.useFakeTimers();
+    const { service, client } = setup({ closeCheckIntervalMs: 10, maxBufferedTrades: 1 });
+    await service.start(["BTCUSDT"], 7);
+    const original = client.handler;
+    let cooling = true;
+    client.handler = async (...args) => {
+      if (cooling) {
+        cooling = false;
+        const { BinanceCooldownError } = await import("./binanceRequestBudget");
+        throw new BinanceCooldownError("MAINNET", { blockedUntil: now + 5_000, reason: "HTTP 418" });
+      }
+      return original(...args);
+    };
+    await expect(service.handleReconnect("BTCUSDT")).rejects.toMatchObject({ name: "BinanceCooldownError" });
+    const callsAfterFailure = client.calls.length;
+
+    await service.ingest(trade({ aggregateTradeId: 5001 }));
+    await service.ingest(trade({ aggregateTradeId: 5002 }));
+    await vi.advanceTimersByTimeAsync(100);
+    expect(client.calls.length).toBe(callsAfterFailure);
+
+    now += 5_000;
+    await vi.advanceTimersByTimeAsync(20);
+    expect(service.getHealth("BTCUSDT").state).toBe("LIVE_STREAMING");
+    expect(client.calls.length).toBeGreaterThan(callsAfterFailure);
   });
 });

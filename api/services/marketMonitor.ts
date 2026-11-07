@@ -227,6 +227,25 @@ export class MarketMonitor {
       const generation = this.generation;
       const removed = new Set([...previous].filter(symbol => !selected.has(symbol)));
       const affectedGroups = [...this.groups].filter(group => group.symbols.some(symbol => removed.has(symbol)));
+      const survivors = new Set(affectedGroups.flatMap(group => group.symbols)
+        .filter(symbol => !removed.has(symbol)));
+      for (const symbol of survivors) {
+        const state = this.states.get(symbol);
+        if (state) {
+          state.connected = false;
+          state.links = { PUBLIC: false, MARKET: false };
+          state.transportReason = "行情连接重组，K线恢复中";
+          state.stableSince = null;
+          state.lastRecoveryAt = this.now();
+        }
+        if (this.candleService) {
+          void this.candleService.handleReconnect(symbol).then(() => {
+            if (this.generation !== generation || this.states.get(symbol) !== state) return;
+            if (state) state.candleError = null;
+            this.refreshRestoredFormingCandles(generation, [symbol]);
+          }).catch(error => this.onCandleFailure(generation, symbol, error));
+        }
+      }
       const reopened = new Set<string>();
       for (const group of affectedGroups) {
         for (const symbol of group.symbols) if (!removed.has(symbol)) reopened.add(symbol);

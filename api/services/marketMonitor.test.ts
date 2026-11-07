@@ -848,4 +848,26 @@ describe("WebSocket 快速风险监测", () => {
     expect(monitor.getSymbolMetrics("ETHUSDT")).toBeUndefined();
     expect(candles.stopCalls).toBe(0);
   });
+
+  it("recovers every surviving symbol when removal splits a production-like combined group", async () => {
+    const candles = new FakeCandleService("MAINNET", true);
+    const { monitor, sockets } = setup({
+      symbols: ["BTCUSDT", "ETHUSDT"],
+      maxStreamsPerConnection: 6,
+      candleService: candles,
+    });
+    candles.completeNextStart();
+    await new Promise(resolve => setImmediate(resolve));
+    expect(sockets).toHaveLength(2);
+    expect(sockets.every(socket => socket.url.includes("btcusdt") && socket.url.includes("ethusdt"))).toBe(true);
+
+    monitor.start(["BTCUSDT"]);
+
+    expect(candles.reconnects).toEqual(["BTCUSDT"]);
+    expect(candles.getHealth("BTCUSDT").state).not.toBe("LIVE_STREAMING");
+    candles.completeNextStart();
+    candles.completeNextReconnect();
+    await new Promise(resolve => setImmediate(resolve));
+    expect(candles.getHealth("BTCUSDT").state).toBe("LIVE_STREAMING");
+  });
 });

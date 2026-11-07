@@ -240,10 +240,11 @@ describeDatabase("Task 4 真实数据库原子执行", () => {
     expect(opened.ok).toBe(true);
     if (!opened.ok) return;
     market.snapshotHook = async () => { throw new Error("实时路径不得重新拉取行情"); };
-
-    await Promise.all(Array.from({ length: 6 }, () => paperService.onRiskPrice("BTCUSDT", 104.4, NOW, 0)));
-
     const db = connection.getDb();
+    const stored = (await db.select().from(schema.positions).where(eq(schema.positions.id, opened.positionId)))[0];
+
+    await Promise.all(Array.from({ length: 6 }, () => paperService.onRiskPrice("BTCUSDT", stored.targetPrice, NOW, 0)));
+
     expect(await db.select().from(schema.executionOrders).where(and(
       eq(schema.executionOrders.positionId, opened.positionId),
       eq(schema.executionOrders.purpose, "CLOSE"),

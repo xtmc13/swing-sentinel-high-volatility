@@ -7,6 +7,7 @@ import type {
   DataSource,
 } from "@contracts/trading";
 import { CandleAggregator } from "./candleAggregator";
+import { MarketMonitor } from "./marketMonitor";
 import type {
   CandleRecoveryCursor,
   CandleRepository,
@@ -509,6 +510,7 @@ describe("CandleService review failure atomicity", () => {
     expect(closed).not.toHaveBeenCalled();
     expect((await repository.loadBars("MAINNET", "BTCUSDT", "1m", 4)).at(-1)?.candle.volume).toBe(1);
 
+    now += 5_000;
     await service.handleReconnect("BTCUSDT");
     expect(service.getHealth("BTCUSDT").state).toBe("LIVE_STREAMING");
     expect(closed).not.toHaveBeenCalled();
@@ -609,6 +611,7 @@ describe("CandleService review failure atomicity", () => {
     await expect(starting).resolves.toBeDefined();
     expect(service.getHealth("BTCUSDT")).toMatchObject({ state: "RECOVERING", bufferedTrades: 2 });
     await expect(service.getCandles("BTCUSDT", "1m", 3)).rejects.toMatchObject({ state: "RECOVERING" });
+    now += 5_000;
     await expect(service.handleReconnect("BTCUSDT")).rejects.toThrow(/event time regressed/i);
     expect(service.getHealth("BTCUSDT")).toMatchObject({ state: "RECOVERING", bufferedTrades: 2 });
   });
@@ -643,6 +646,7 @@ describe("CandleService review failure atomicity", () => {
     expect(service.getHealth("BTCUSDT").errorReason).toMatch(/injected candle persistence failure/);
     await expect(service.getCandles("BTCUSDT", "1m", 3)).rejects.toMatchObject({ state: "RECOVERING" });
 
+    now += 5_000;
     await service.handleReconnect("BTCUSDT");
     expect(service.getHealth("BTCUSDT")).toMatchObject({ state: "LIVE_STREAMING", bufferedTrades: 0 });
     expect(service.getFormingCandle("BTCUSDT", "1m")?.volume).toBe(6);
@@ -676,6 +680,7 @@ describe("CandleService review failure atomicity", () => {
     client.handler = async (...args) => (await original(...args)).map(bar =>
       args[1] === "1m" && bar.time === (T0 + 12 * 3_600_000) / 1000 ? { ...bar, volume: 2 } : bar
     );
+    now += 5_000;
     await service.handleReconnect("BTCUSDT");
     expect(service.getHealth("BTCUSDT").state).toBe("LIVE_STREAMING");
     expect(first).toHaveBeenCalledTimes(1);
@@ -702,6 +707,7 @@ describe("CandleService re-review lifecycle regressions", () => {
     await expect(starting).resolves.toBeDefined();
     expect(service.getHealth("BTCUSDT")).toMatchObject({ state: "RECOVERING", bufferedTrades: 1 });
 
+    now += 5_000;
     await expect(service.handleReconnect("BTCUSDT")).rejects.toThrow(/event time regressed/i);
     expect(service.getHealth("BTCUSDT")).toMatchObject({
       state: "RECOVERING",
@@ -1100,5 +1106,61 @@ describe("CandleService final review regressions", () => {
     await vi.advanceTimersByTimeAsync(20);
     expect(service.getHealth("BTCUSDT").state).toBe("LIVE_STREAMING");
     expect(client.calls.length).toBeGreaterThan(callsAfterFailure);
+  });
+
+  it("combined-group removal never accelerates a survivor's active 418 recovery", async () => {
+    vi.useFakeTimers();
+    const { service, client } = setup({ closeCheckIntervalMs: 10 });
+    await service.start(["BTCUSDT", "ETHUSDT"], 7);
+    const sockets: { url: string; closed: boolean }[] = [];
+    const monitor = new MarketMonitor({
+      client: client as never,
+      candleService: service,
+      now: () => now,
+      maxStreamsPerConnection: 6,
+      restPollIntervalMs: 0,
+      webSocketFactory: url => {
+        const listeners = new Map<string, ((event: unknown) => void)[]>();
+        const socket = {
+          url,
+          closed: false,
+          addEventListener(type: string, listener: (event: unknown) => void) {
+            listeners.set(type, [...(listeners.get(type) ?? []), listener]);
+          },
+          close() { socket.closed = true; },
+        };
+        sockets.push(socket);
+        return socket;
+      },
+    });
+    monitor.start(["BTCUSDT", "ETHUSDT"]);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sockets).toHaveLength(2);
+    expect(sockets.every(socket => socket.url.includes("btcusdt") && socket.url.includes("ethusdt"))).toBe(true);
+
+    const original = client.handler;
+    let cooling = true;
+    client.handler = async (...args) => {
+      if (cooling) {
+        cooling = false;
+        const { BinanceCooldownError } = await import("./binanceRequestBudget");
+        throw new BinanceCooldownError("MAINNET", { blockedUntil: now + 5_000, reason: "HTTP 418" });
+      }
+      return original(...args);
+    };
+    await expect(service.handleReconnect("BTCUSDT")).rejects.toMatchObject({ name: "BinanceCooldownError" });
+    const callsAfterCooldown = client.calls.length;
+
+    monitor.start(["BTCUSDT"]);
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(client.calls.length).toBe(callsAfterCooldown);
+    expect(service.getHealth("BTCUSDT").state).toBe("RECOVERING");
+
+    now += 5_000;
+    await vi.advanceTimersByTimeAsync(20);
+    expect(service.getHealth("BTCUSDT").state).toBe("LIVE_STREAMING");
+    expect(client.calls.length).toBeGreaterThan(callsAfterCooldown);
+    monitor.stop();
   });
 });

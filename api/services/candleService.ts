@@ -393,11 +393,11 @@ export class CandleService {
     if (runtime.state === "STOPPED") throw new CandleNotReadyError(symbol, "STOPPED");
     runtime.state = "RECOVERING";
     runtime.errorReason = "WebSocket reconnected; validating the candle seam";
-    runtime.retryNotBefore = 0;
     runtime.recoveryCount += 1;
     const transition = ++runtime.transition;
     const from = runtime.lastClosedTime === null ? null : runtime.lastClosedTime + 1;
     if (from !== null) this.retainRecoveryFrom(runtime, from);
+    if (this.now() < runtime.retryNotBefore) return;
     await this.enqueue(runtime, () => this.restore(runtime, from, false, transition));
   }
 
@@ -480,10 +480,10 @@ export class CandleService {
         if (error instanceof Error && /Candle mismatch/.test(error.message)) {
           runtime.state = "RECOVERING";
           runtime.errorReason = error.message;
-          runtime.retryNotBefore = 0;
           runtime.recoveryCount += 1;
           this.retainRecoveryFrom(runtime, startTime);
           const transition = ++runtime.transition;
+          if (this.now() < runtime.retryNotBefore) return;
           await this.restore(runtime, startTime, false, transition);
           return;
         }
@@ -564,7 +564,7 @@ export class CandleService {
     const message = error instanceof Error ? error.message : String(error);
     runtime.state = "RECOVERING";
     runtime.errorReason = message;
-    runtime.retryNotBefore = this.recoveryDelay(error);
+    runtime.retryNotBefore = Math.max(runtime.retryNotBefore, this.recoveryDelay(error));
     try {
       await this.repository.saveCursorAndBars(
         runtime.source, runtime.symbol, this.cursor(runtime, "RECOVERING"), [],
@@ -581,16 +581,16 @@ export class CandleService {
     runtime.state = "RECOVERING";
     const message = runtime.errorReason ?? (error instanceof Error ? error.message : String(error));
     runtime.errorReason = `Background close failed: ${message}`;
-    runtime.retryNotBefore = this.recoveryDelay(error);
+    runtime.retryNotBefore = Math.max(runtime.retryNotBefore, this.recoveryDelay(error));
   }
 
   private async recoverInline(runtime: SymbolRuntime, reason: string, from: number): Promise<void> {
     runtime.state = "RECOVERING";
     runtime.errorReason = reason;
-    runtime.retryNotBefore = 0;
     runtime.recoveryCount += 1;
     this.retainRecoveryFrom(runtime, from);
     const transition = ++runtime.transition;
+    if (this.now() < runtime.retryNotBefore) return;
     await this.restore(runtime, from, false, transition);
   }
 
@@ -629,11 +629,11 @@ export class CandleService {
       const from = Math.min(...unverifiedDue.map(update => openTime(update.candle)));
       runtime.state = "RECOVERING";
       runtime.errorReason = "Initial forming candle requires exact closed-bar REST parity";
-      runtime.retryNotBefore = 0;
       runtime.recoveryCount += 1;
       this.retainRecoveryFrom(runtime, from);
       const transition = ++runtime.transition;
       for (const update of due) runtime.forming.delete(update.interval);
+      if (this.now() < runtime.retryNotBefore) return;
       await this.restore(runtime, from, false, transition);
       return;
     }
@@ -906,10 +906,10 @@ export class CandleService {
       prefixCommitted = true;
       if (runtime.lastClosedTime !== null) runtime.aggregator.prune(runtime.lastClosedTime);
       if (verificationFrom !== null) {
-        runtime.retryNotBefore = 0;
         runtime.recoveryCount += 1;
         this.retainRecoveryFrom(runtime, verificationFrom);
         const nextTransition = ++runtime.transition;
+        if (this.now() < runtime.retryNotBefore) return;
         await this.restore(runtime, verificationFrom, false, nextTransition);
         return;
       }
@@ -919,6 +919,7 @@ export class CandleService {
         const replayFrom = runtime.lastClosedTime === null ? null : runtime.lastClosedTime + 1;
         if (replayFrom !== null) this.retainRecoveryFrom(runtime, replayFrom);
         const nextTransition = ++runtime.transition;
+        if (this.now() < runtime.retryNotBefore) return;
         await this.restore(runtime, replayFrom, false, nextTransition);
         return;
       }

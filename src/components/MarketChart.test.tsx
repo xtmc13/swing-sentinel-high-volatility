@@ -109,4 +109,15 @@ describe("MarketChart 本地实时状态", () => {
     expect(html).not.toContain("FORMING");
     expect(html).not.toContain("K线加载失败");
   });
+
+  it("健康记录缺失时显示固定 0，不虚构 STOPPED 或未就绪状态", () => {
+    view.data = { closed: [], forming: null, health: null };
+
+    const html = renderChart();
+
+    expect(html).toMatch(/本地K线 <b[^>]*>0<\/b>/);
+    expect(html).toContain("15m · 0");
+    expect(html).not.toContain("STOPPED");
+    expect(html).not.toContain("本地K线未就绪");
+  });
 });

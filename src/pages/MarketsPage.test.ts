@@ -1,7 +1,9 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { DEFAULT_SETTINGS } from "@contracts/trading";
+
+const view = vi.hoisted(() => ({ healthMissing: false }));
 
 vi.mock("react-router", () => ({ useNavigate: () => vi.fn() }));
 vi.mock("@/components/VolatilityBadge", () => ({ default: () => null }));
@@ -19,7 +21,7 @@ vi.mock("@/components/terminal-context", () => ({
         metrics: { atrQuantile: null, tickSigma: null, spreadRatio: null },
       }],
       marketQuality: {},
-      candleHealth: [{
+      candleHealth: view.healthMissing ? [] : [{
         symbol: "BTCUSDT",
         source: "MAINNET",
         sourceGeneration: 4,
@@ -40,6 +42,10 @@ vi.mock("@/components/terminal-context", () => ({
 import MarketsPage from "./MarketsPage";
 
 describe("MarketsPage 不可用数值", () => {
+  beforeEach(() => {
+    view.healthMissing = false;
+  });
+
   it("使用固定零值而不是横线或 NaN", () => {
     const html = renderToStaticMarkup(createElement(MarketsPage));
 
@@ -63,5 +69,14 @@ describe("MarketsPage 不可用数值", () => {
     expect(html).toContain("REST 对账");
     expect(html).toContain("overflow-x-auto");
     expect(html).toContain("tabindex=\"0\"");
+  });
+
+  it("每币健康记录缺失时显示固定 0，不虚构 STOPPED", () => {
+    view.healthMissing = true;
+
+    const html = renderToStaticMarkup(createElement(MarketsPage));
+
+    expect(html).toContain("<div class=\"data-warning\">0</div>");
+    expect(html).not.toContain("STOPPED");
   });
 });

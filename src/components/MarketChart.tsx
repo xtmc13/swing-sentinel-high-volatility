@@ -26,6 +26,7 @@ export default function MarketChart({ symbol, market, interval, onIntervalChange
   const container = useRef<HTMLDivElement>(null);
   const chart = useRef<IChartApi | null>(null);
   const candleSeries = useRef<ISeriesApi<"Candlestick"> | null>(null);
+  const formingSeries = useRef<ISeriesApi<"Candlestick"> | null>(null);
   const ema20Series = useRef<ISeriesApi<"Line"> | null>(null);
   const ema50Series = useRef<ISeriesApi<"Line"> | null>(null);
   const volumeSeries = useRef<ISeriesApi<"Histogram"> | null>(null);
@@ -59,6 +60,11 @@ export default function MarketChart({ symbol, market, interval, onIntervalChange
       upColor: "#34d399", downColor: "#f87171", borderVisible: false,
       wickUpColor: "#34d399", wickDownColor: "#f87171",
     });
+    formingSeries.current = instance.addSeries(CandlestickSeries, {
+      upColor: "rgba(251,191,36,.35)", downColor: "rgba(251,191,36,.35)",
+      wickUpColor: "#fbbf24", wickDownColor: "#fbbf24",
+      borderUpColor: "#fbbf24", borderDownColor: "#fbbf24", borderVisible: true,
+    });
     ema20Series.current = instance.addSeries(LineSeries, { color: "#22d3ee", lineWidth: 1, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false });
     ema50Series.current = instance.addSeries(LineSeries, { color: "#fbbf24", lineWidth: 1, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false });
     volumeSeries.current = instance.addSeries(HistogramSeries, { priceScaleId: "volume", priceFormat: { type: "volume" }, lastValueVisible: false, priceLineVisible: false });
@@ -76,14 +82,14 @@ export default function MarketChart({ symbol, market, interval, onIntervalChange
   const forming = candles.data?.forming ?? null;
 
   const seriesData = useMemo(() => {
-    const rows = candles.data
-      ? [...candles.data.closed, ...(candles.data.forming ? [candles.data.forming] : [])]
-      : [];
+    const rows = candles.data?.closed ?? [];
+    const formingRow = candles.data?.forming ?? null;
     const closes = rows.map((row) => row.close);
     const ema20 = ema(closes, 20);
     const ema50 = ema(closes, 50);
     return {
       candles: rows.map((row) => ({ time: row.time as UTCTimestamp, open: row.open, high: row.high, low: row.low, close: row.close })),
+      forming: formingRow ? [{ time: formingRow.time as UTCTimestamp, open: formingRow.open, high: formingRow.high, low: formingRow.low, close: formingRow.close }] : [],
       ema20: rows.map((row, index) => ({ time: row.time as UTCTimestamp, value: ema20[index] })),
       ema50: rows.map((row, index) => ({ time: row.time as UTCTimestamp, value: ema50[index] })),
       volume: rows.map((row) => ({ time: row.time as UTCTimestamp, value: row.volume, color: row.close >= row.open ? "rgba(52,211,153,.25)" : "rgba(248,113,113,.22)" })),
@@ -92,10 +98,11 @@ export default function MarketChart({ symbol, market, interval, onIntervalChange
 
   useEffect(() => {
     candleSeries.current?.setData(seriesData.candles);
+    formingSeries.current?.setData(seriesData.forming);
     ema20Series.current?.setData(seriesData.ema20);
     ema50Series.current?.setData(seriesData.ema50);
     volumeSeries.current?.setData(seriesData.volume);
-    if (seriesData.candles.length) chart.current?.timeScale().scrollToRealTime();
+    if (seriesData.candles.length || seriesData.forming.length) chart.current?.timeScale().scrollToRealTime();
   }, [seriesData]);
 
   return (
@@ -120,11 +127,11 @@ export default function MarketChart({ symbol, market, interval, onIntervalChange
         <span>点差 <b className="font-normal text-[#c5d0df]">{(market?.spreadBps ?? 0).toFixed(2)} bps</b></span>
         <span>资金费率 <b className="font-normal text-[#c5d0df]">{formatPercent((market?.fundingRate ?? 0) * 100, 4)}</b></span>
         <span>24H 成交额 <b className="font-normal text-[#c5d0df]">{formatCompact(market?.quoteVolume ?? 0)}</b></span>
-        <span className="ml-auto"><i className="mr-1 inline-block h-[2px] w-3 bg-[#22d3ee] align-middle" />EMA20 <i className="ml-3 mr-1 inline-block h-[2px] w-3 bg-[#fbbf24] align-middle" />EMA50</span>
+        <span className="ml-auto"><i className="mr-1 inline-block h-[2px] w-3 bg-[#22d3ee] align-middle" />EMA20 <i className="ml-3 mr-1 inline-block h-[2px] w-3 bg-[#fbbf24] align-middle" />EMA50 · 仅已收盘</span>
       </div>
       <div className="flex flex-wrap gap-x-5 gap-y-2 border-b border-[#141f33] px-4 py-2 text-[9px] text-[#8290aa]" aria-live="polite">
-        <span>本地K线 <b className={`font-normal ${health?.state === "LIVE_STREAMING" ? "data-live" : "data-warning"}`}>{health?.state ?? "STOPPED"}</b></span>
-        <span>当前周期 <b className="font-normal text-[#c5d0df]">{interval} · {forming ? "FORMING · 未收盘" : health?.state === "LIVE_STREAMING" ? "等待 forming 成交" : "未就绪"}</b></span>
+        <span>本地K线 <b className={`font-normal ${health?.state === "LIVE_STREAMING" ? "data-live" : "data-warning"}`}>{health?.state ?? "0"}</b></span>
+        <span>当前周期 <b className="font-normal text-[#c5d0df]">{interval} · {forming ? "FORMING · 未收盘" : health ? health.state === "LIVE_STREAMING" ? "等待 forming 成交" : "未就绪" : "0"}</b></span>
         <span>最近收盘 <b className="font-normal text-[#c5d0df]">{formatPrice(lastClosed?.close ?? 0)} · {lastClosed ? `${formatTime(new Date(lastClosed.closeTime))} UTC` : "0"}</b></span>
         <span>最后成交 <b className="font-normal text-[#c5d0df]">{health?.lastTradeTime ? `${formatTime(new Date(health.lastTradeTime))} UTC` : "0"}</b></span>
         <span>REST 对账 <b className="font-normal text-[#c5d0df]">{health?.lastReconciledTime ? `${formatTime(new Date(health.lastReconciledTime))} UTC` : "0"}</b></span>

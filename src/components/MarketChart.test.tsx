@@ -120,4 +120,10 @@ describe("MarketChart 本地实时状态", () => {
     expect(html).not.toContain("STOPPED");
     expect(html).not.toContain("本地K线未就绪");
   });
+
+  it("does not announce two-second telemetry counters through a live region", () => {
+    view.data = { closed: [closed], forming, health };
+
+    expect(renderChart()).not.toContain("aria-live");
+  });
 });

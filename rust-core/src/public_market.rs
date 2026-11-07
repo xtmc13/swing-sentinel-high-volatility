@@ -244,7 +244,15 @@ impl BinancePublicClient {
             let status = response.status().as_u16();
             let headers = response.headers().clone();
             self.latch_rate_limit(status, &headers)?;
-            let body = bounded_text(response, MAX_COOLDOWN_RESPONSE_BYTES).await?;
+            let body = match bounded_text(response, MAX_COOLDOWN_RESPONSE_BYTES).await {
+                Ok(body) => body,
+                Err(error) => {
+                    self.report_rate_limit(status, &headers, "").await?;
+                    return Err(PublicError(format!(
+                        "Binance REST status {status}; shared cooldown recorded; body read failed: {error}"
+                    )));
+                }
+            };
             if status == 418 {
                 if let Some(blocked_until) = parse_banned_until(&body) {
                     self.latch_cooldown(RawCooldown {
@@ -617,5 +625,66 @@ mod tests {
             "unexpected error: {error}"
         );
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn rate_limit_status_and_headers_are_reported_when_bounded_body_read_fails() {
+        let rest_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let rest_address = rest_listener.local_addr().unwrap();
+        let rest_server = tokio::spawn(async move {
+            let (mut socket, _) = rest_listener.accept().await.unwrap();
+            let mut request = [0; 2048];
+            let _ = socket.read(&mut request).await.unwrap();
+            socket
+                .write_all(
+                    b"HTTP/1.1 418 I'm a teapot\r\nContent-Length: 20000\r\nRetry-After: 120\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            socket.write_all(b"body read must not block reporting").await.unwrap();
+        });
+
+        let cooldown_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cooldown_address = cooldown_listener.local_addr().unwrap();
+        let (reported_tx, reported_rx) = tokio::sync::oneshot::channel();
+        let mut reported_tx = Some(reported_tx);
+        let cooldown_server = tokio::spawn(async move {
+            for index in 0..2 {
+                let (mut socket, _) = cooldown_listener.accept().await.unwrap();
+                let mut request = [0; 8192];
+                let read = socket.read(&mut request).await.unwrap();
+                let text = String::from_utf8_lossy(&request[..read]).into_owned();
+                if index == 1 {
+                    reported_tx.take().unwrap().send(text).unwrap();
+                }
+                let body = if index == 0 { "null" } else { "{}" };
+                socket
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let client = BinancePublicClient::new_with_endpoints(
+            Duration::from_secs(2),
+            &format!("http://{rest_address}/"),
+            &format!("http://{cooldown_address}/internal/binance/cooldown"),
+        )
+        .unwrap();
+        let error = client.depth_snapshot("BTCUSDT", 5).await.unwrap_err();
+        assert!(error.0.contains("418"), "unexpected error: {error}");
+        let report = reported_rx.await.unwrap();
+        assert!(report.contains("\"status\":418"), "missing status: {report}");
+        assert!(report.contains("retry-after"), "missing headers: {report}");
+        assert!(report.contains("\"body\":\"\""), "body should be empty: {report}");
+        rest_server.await.unwrap();
+        cooldown_server.await.unwrap();
     }
 }

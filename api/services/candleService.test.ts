@@ -250,16 +250,16 @@ describe("CandleService startup seam", () => {
     expect(service.getHealth("BTCUSDT")).toMatchObject({ state: "LIVE_STREAMING", sourceGeneration: 7 });
   });
 
-  it("loads durable history before controlled REST and rejects a local/REST seam disagreement", async () => {
+  it("loads durable history before controlled REST and repairs a local/REST seam disagreement", async () => {
     const { service, repository, client } = setup();
     await seedCompleteHistory(repository);
     const wrong = update(Math.floor(now / 60_000) * 60_000 - 60_000, "1m", 999);
     await repository.saveClosedBars("MAINNET", "BTCUSDT", "1m", [wrong]);
 
-    await expect(service.start(["BTCUSDT"], 7)).rejects.toThrow(/mismatch/i);
+    await expect(service.start(["BTCUSDT"], 7)).resolves.toBeDefined();
 
-    expect(service.getHealth("BTCUSDT").state).toBe("RECOVERING");
-    await expect(service.getCandles("BTCUSDT", "1m", 3)).rejects.toBeInstanceOf(CandleNotReadyError);
+    expect(service.getHealth("BTCUSDT").state).toBe("LIVE_STREAMING");
+    expect((await service.getCandles("BTCUSDT", "1m", 3)).at(-1)?.close).toBe(100);
     expect(client.calls.some(call => call.interval === "1m")).toBe(true);
   });
 
@@ -396,9 +396,10 @@ describe("CandleService exact empty intervals", () => {
       return rows.filter(bar => !(interval === "1m" && bar.time === emptyOpen / 1000));
     };
 
-    await expect(service.start(["BTCUSDT"], 7)).rejects.toThrow(/empty/i);
+    await expect(service.start(["BTCUSDT"], 7)).resolves.toBeDefined();
 
     expect(service.getHealth("BTCUSDT").state).toBe("RECOVERING");
+    expect(service.getHealth("BTCUSDT").errorReason).toMatch(/empty/i);
     expect((await repository.loadBars("MAINNET", "BTCUSDT", "1m", 3)).some(bar => bar.synthetic)).toBe(false);
   });
 });
@@ -453,7 +454,7 @@ describe("CandleService historical REST parity", () => {
     expect(service.getHealth("BTCUSDT").state).toBe("LIVE_STREAMING");
   });
 
-  it("fails closed when any historical-window value exceeds 1e-8 relative tolerance", async () => {
+  it("repairs a historical-window mismatch from authoritative REST and reopens only after verification", async () => {
     const { service, client } = await startAggregatedHistory();
     const original = client.handler;
     client.handler = async (...args) => (await original(...args)).map((bar, index) => ({
@@ -463,15 +464,15 @@ describe("CandleService historical REST parity", () => {
 
     await expect(service.reconcile(
       "BTCUSDT", "1m", T0 + 11 * 3_600_000 + 57 * 60_000, T0 + 12 * 3_600_000 - 1,
-    )).rejects.toThrow(/mismatch/i);
+    )).resolves.toBeUndefined();
 
-    expect(service.getHealth("BTCUSDT").state).toBe("RECOVERING");
-    await expect(service.getCandles("BTCUSDT", "1m", 3)).rejects.toMatchObject({ state: "RECOVERING" });
+    expect(service.getHealth("BTCUSDT").state).toBe("LIVE_STREAMING");
+    expect((await service.getCandles("BTCUSDT", "1m", 3))[1].high).toBeGreaterThan(100);
   });
 });
 
 describe("CandleService source generation", () => {
-  it("isolates a source switch and fails closed on a trade from the old generation", async () => {
+  it("isolates a source switch and ignores a trade from the old generation without corrupting valid state", async () => {
     const { service, client } = setup();
     await service.start(["BTCUSDT"], 7);
     client.dataSource = "TESTNET";
@@ -480,8 +481,8 @@ describe("CandleService source generation", () => {
 
     expect((await service.getCandles("BTCUSDT", "1m", 1))[0].close).toBe(200);
     await expect(service.ingest(trade())).rejects.toThrow(/source|generation/i);
-    expect(service.getHealth("BTCUSDT").state).toBe("RECOVERING");
-    await expect(service.getCandles("BTCUSDT", "1m", 1)).rejects.toMatchObject({ state: "RECOVERING" });
+    expect(service.getHealth("BTCUSDT").state).toBe("LIVE_STREAMING");
+    expect((await service.getCandles("BTCUSDT", "1m", 1))[0].close).toBe(200);
   });
 });
 
@@ -599,7 +600,7 @@ describe("CandleService review failure atomicity", () => {
     }));
     gate.resolve();
 
-    await expect(starting).rejects.toThrow(/event time regressed/i);
+    await expect(starting).resolves.toBeDefined();
     expect(service.getHealth("BTCUSDT")).toMatchObject({ state: "RECOVERING", bufferedTrades: 2 });
     await expect(service.getCandles("BTCUSDT", "1m", 3)).rejects.toMatchObject({ state: "RECOVERING" });
     await expect(service.handleReconnect("BTCUSDT")).rejects.toThrow(/event time regressed/i);
@@ -631,8 +632,9 @@ describe("CandleService review failure atomicity", () => {
     repository.saveFailures = 1;
     gate.resolve();
 
-    await expect(starting).rejects.toThrow(/injected candle persistence failure/);
+    await expect(starting).resolves.toBeDefined();
     expect(service.getHealth("BTCUSDT")).toMatchObject({ state: "RECOVERING", bufferedTrades: 2 });
+    expect(service.getHealth("BTCUSDT").errorReason).toMatch(/injected candle persistence failure/);
     await expect(service.getCandles("BTCUSDT", "1m", 3)).rejects.toMatchObject({ state: "RECOVERING" });
 
     await service.handleReconnect("BTCUSDT");
@@ -691,7 +693,7 @@ describe("CandleService re-review lifecycle regressions", () => {
     }));
     gate.resolve();
 
-    await expect(starting).rejects.toThrow(/event time regressed/i);
+    await expect(starting).resolves.toBeDefined();
     expect(service.getHealth("BTCUSDT")).toMatchObject({ state: "RECOVERING", bufferedTrades: 1 });
 
     await expect(service.handleReconnect("BTCUSDT")).rejects.toThrow(/event time regressed/i);
@@ -856,5 +858,143 @@ describe("CandleService shutdown async context", () => {
     expect(restarted).toBe(true);
     expect(closed).toHaveBeenCalledTimes(1);
     expect(service.getHealth("BTCUSDT").state).toBe("LIVE_STREAMING");
+  });
+});
+
+describe("CandleService final review regressions", () => {
+  it("never persists or emits a restart-reconstructed partial 5M close without exact REST parity", async () => {
+    const { service, client, repository } = setup({ closeCheckIntervalMs: 5 });
+    now = T0 + 12 * 3_600_000 + 120_000;
+    const gate = deferred();
+    const original = client.handler;
+    let first = true;
+    client.handler = async (...args) => {
+      if (first) {
+        first = false;
+        await gate.promise;
+      }
+      return original(...args);
+    };
+    const closed = vi.fn();
+    service.onClosed(closed);
+
+    const starting = service.start(["BTCUSDT"], 7);
+    await service.ingest(trade({
+      aggregateTradeId: 2000,
+      tradeTime: T0 + 12 * 3_600_000 + 150_000,
+      eventTime: T0 + 12 * 3_600_000 + 150_001,
+      price: 500,
+      quantity: 9,
+    }));
+    gate.resolve();
+    await starting;
+    now = T0 + 12 * 3_600_000 + 330_000;
+    await service.ingest(trade({
+      aggregateTradeId: 2001,
+      tradeTime: T0 + 12 * 3_600_000 + 301_000,
+      eventTime: T0 + 12 * 3_600_000 + 301_001,
+      price: 101,
+    }));
+
+    const fiveMinute = await repository.loadBars("MAINNET", "BTCUSDT", "5m", 4);
+    expect(fiveMinute.at(-1)?.candle).toMatchObject({ close: 100, volume: 1 });
+    expect(fiveMinute.some(bar => bar.candle.close === 500 || bar.candle.volume === 9)).toBe(false);
+    expect(closed.mock.calls.filter(([update]) => update.interval === "5m" && update.candle.close === 500)).toHaveLength(0);
+  });
+
+  it("corrects a previously persisted mismatch from authoritative REST and verifies it before going live", async () => {
+    const { service, repository, client } = setup();
+    await seedCompleteHistory(repository);
+    const wrong = update(Math.floor(now / 60_000) * 60_000 - 60_000, "1m", 999);
+    await repository.saveClosedBars("MAINNET", "BTCUSDT", "1m", [wrong]);
+
+    await expect(service.start(["BTCUSDT"], 7)).resolves.toBeDefined();
+
+    expect(service.getHealth("BTCUSDT").state).toBe("LIVE_STREAMING");
+    expect((await service.getCandles("BTCUSDT", "1m", 3)).at(-1)?.close).toBe(100);
+    expect((await repository.loadBars("MAINNET", "BTCUSDT", "1m", 3)).at(-1)?.candle.close).toBe(100);
+    expect(client.calls.filter(call => call.interval === "1m").length).toBeGreaterThanOrEqual(2);
+  });
+
+  it("retries recovery after the actual cooldown expires without a reconnect", async () => {
+    vi.useFakeTimers();
+    const { service, client } = setup({ closeCheckIntervalMs: 10 });
+    await service.start(["BTCUSDT"], 7);
+    const original = client.handler;
+    let cooldownFailures = 0;
+    client.handler = async (...args) => {
+      if (cooldownFailures === 0) {
+        cooldownFailures += 1;
+        const { BinanceCooldownError } = await import("./binanceRequestBudget");
+        throw new BinanceCooldownError("MAINNET", { blockedUntil: now + 5_000, reason: "HTTP 429" });
+      }
+      return original(...args);
+    };
+
+    await expect(service.handleReconnect("BTCUSDT")).rejects.toMatchObject({ name: "BinanceCooldownError" });
+    expect(service.getHealth("BTCUSDT").state).toBe("RECOVERING");
+    const callsAfterFailure = client.calls.length;
+    await vi.advanceTimersByTimeAsync(100);
+    expect(client.calls.length).toBe(callsAfterFailure);
+
+    now += 5_000;
+    await vi.advanceTimersByTimeAsync(20);
+
+    expect(service.getHealth("BTCUSDT").state).toBe("LIVE_STREAMING");
+    expect(client.calls.length).toBeGreaterThan(callsAfterFailure);
+  });
+
+  it("ignores stale and invalid trades without degrading valid live state", async () => {
+    const { service } = setup();
+    await service.start(["BTCUSDT"], 7);
+    await service.ingest(trade());
+
+    await expect(service.ingest(trade({ aggregateTradeId: 1002, price: Number.NaN }))).rejects.toThrow(/invalid/i);
+    await expect(service.ingest(trade({ sourceGeneration: 6, aggregateTradeId: 1001 }))).rejects.toThrow(/source|generation/i);
+
+    expect(service.getHealth("BTCUSDT")).toMatchObject({ state: "LIVE_STREAMING", recoveryCount: 0 });
+    expect(service.getFormingCandle("BTCUSDT", "1m")?.volume).toBe(2);
+  });
+
+  it("bounds recovery buffering and isolates per-symbol startup failures", async () => {
+    const { service, client } = setup({ maxBufferedTrades: 2 } as Partial<CandleServiceOptions>);
+    const original = client.handler;
+    client.handler = async (symbol, ...args) => {
+      if (symbol === "ETHUSDT") throw new Error("ETH startup failed");
+      return original(symbol, ...args);
+    };
+
+    await expect(service.start(["BTCUSDT", "ETHUSDT"], 7)).resolves.toBeDefined();
+    expect(service.getHealth("BTCUSDT").state).toBe("LIVE_STREAMING");
+    expect(service.getHealth("ETHUSDT").state).toBe("RECOVERING");
+
+    const gate = deferred();
+    client.handler = async (symbol, ...args) => {
+      if (symbol === "BTCUSDT") await gate.promise;
+      return original(symbol, ...args);
+    };
+    const recovering = service.handleReconnect("BTCUSDT");
+    await service.ingest(trade({ aggregateTradeId: 3001 }));
+    await service.ingest(trade({ aggregateTradeId: 3002, tradeTime: trade().tradeTime + 1, eventTime: trade().eventTime + 1 }));
+    await service.ingest(trade({ aggregateTradeId: 3003, tradeTime: trade().tradeTime + 2, eventTime: trade().eventTime + 2 }));
+    expect(service.getHealth("BTCUSDT").bufferedTrades).toBeLessThanOrEqual(2);
+    gate.resolve();
+    await recovering;
+  });
+
+  it("adds and removes only changed candle runtimes without rebuilding unchanged history", async () => {
+    const { service, client } = setup();
+    await service.start(["BTCUSDT", "ETHUSDT"], 7);
+    const unchangedCalls = client.calls.filter(call => call.symbol !== "SOLUSDT").length;
+
+    await service.start(["BTCUSDT", "ETHUSDT", "SOLUSDT"], 7);
+    expect(client.calls.filter(call => call.symbol !== "SOLUSDT")).toHaveLength(unchangedCalls);
+    expect(service.getHealth("BTCUSDT").state).toBe("LIVE_STREAMING");
+    expect(service.getHealth("ETHUSDT").state).toBe("LIVE_STREAMING");
+
+    const callsBeforeRemoval = client.calls.length;
+    await service.start(["BTCUSDT", "SOLUSDT"], 7);
+    expect(service.getHealth("ETHUSDT").state).toBe("STOPPED");
+    expect(client.calls.length).toBe(callsBeforeRemoval);
   });
 });

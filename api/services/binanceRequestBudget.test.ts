@@ -106,4 +106,22 @@ describe("BinanceRequestBudget", () => {
       blockedUntil: NOW + 120_000,
     });
   });
+
+  it("exposes real used-weight, limit and window telemetry", async () => {
+    const budget = new BinanceRequestBudget({
+      store: new InMemoryBinanceCooldownStore(),
+      now: () => NOW,
+      weightLimitPerMinute: 100,
+    });
+    await budget.beforeRequest("MAINNET", 7);
+    await budget.recordResponse("MAINNET", 200, new Headers({ "X-MBX-USED-WEIGHT-1M": "42" }));
+
+    expect(budget.getTelemetry("MAINNET")).toEqual({
+      source: "MAINNET",
+      usedWeight: 42,
+      weightLimit: 100,
+      windowStartedAt: NOW,
+      windowMs: 60_000,
+    });
+  });
 });

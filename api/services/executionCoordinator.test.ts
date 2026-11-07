@@ -814,4 +814,24 @@ describe("ExecutionCoordinator", () => {
     expect(dashboard.positions).toEqual([]);
     expect(paper.snapshot).not.toHaveBeenCalled();
   });
+
+  it("returns the local PAPER plus LIVE position union without signed REST, including unsettled exits", async () => {
+    const livePosition = { ...position, id: "live-eth", symbol: "ETHUSDT", exitPending: true };
+    const paper = adapter({
+      localPositions: vi.fn(async () => [position]),
+      positions: vi.fn(async () => { throw new Error("signed paper path is forbidden"); }),
+    });
+    const live = adapter({
+      localPositions: vi.fn(async () => [livePosition]),
+      positions: vi.fn(async () => { throw new Error("signed LIVE REST is forbidden"); }),
+    });
+    const h = setup({ paper, live, settings: { executionMode: "PAPER" } });
+
+    await expect(h.coordinator.positions()).resolves.toEqual([position, livePosition]);
+
+    expect(paper.localPositions).toHaveBeenCalledTimes(1);
+    expect(live.localPositions).toHaveBeenCalledTimes(1);
+    expect(paper.positions).not.toHaveBeenCalled();
+    expect(live.positions).not.toHaveBeenCalled();
+  });
 });

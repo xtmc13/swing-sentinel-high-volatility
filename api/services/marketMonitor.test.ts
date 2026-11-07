@@ -827,4 +827,25 @@ describe("WebSocket 快速风险监测", () => {
 
     expect(sockets[0].readyState).toBe(3);
   });
+
+  it("incremental pool changes preserve unchanged sockets and never stop all candle runtimes", () => {
+    const { monitor, sockets, candles } = setup({ symbols: ["BTCUSDT", "ETHUSDT"] });
+    const btcSockets = sockets.filter(socket => socket.url.includes("btcusdt"));
+    const ethSockets = sockets.filter(socket => socket.url.includes("ethusdt"));
+
+    monitor.start(["BTCUSDT", "ETHUSDT", "SOLUSDT"]);
+
+    expect(sockets).toHaveLength(6);
+    expect([...btcSockets, ...ethSockets].every(socket => socket.readyState !== 3)).toBe(true);
+    expect(candles.stopCalls).toBe(0);
+    expect(monitor.getSymbolMetrics("BTCUSDT")).toBeDefined();
+    expect(monitor.getSymbolMetrics("SOLUSDT")).toBeDefined();
+
+    monitor.start(["BTCUSDT", "SOLUSDT"]);
+
+    expect(btcSockets.every(socket => socket.readyState !== 3)).toBe(true);
+    expect(ethSockets.every(socket => socket.readyState === 3)).toBe(true);
+    expect(monitor.getSymbolMetrics("ETHUSDT")).toBeUndefined();
+    expect(candles.stopCalls).toBe(0);
+  });
 });

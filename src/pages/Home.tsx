@@ -144,6 +144,7 @@ export default function Home() {
                   ["丢包", data.monitor.missedMessages === null ? "未检测" : formatMissedMessages(data.monitor.missedMessages)],
                   ["限流", `${data.monitor.rateLimits} 次`],
                   ["418/429 cooldown", data.restCooldown ? `${data.restCooldown.reason} · ${formatTime(new Date(data.restCooldown.blockedUntil))} UTC` : "0"],
+                  ["REST 权重", data.restBudget ? `${data.restBudget.usedWeight}/${data.restBudget.weightLimit} · ${data.restBudget.windowMs / 1000}s 窗口` : "不可用"],
                   ["降级合约", `${data.monitor.degradedSymbols} 个`],
                   ["消息", `${data.monitor.messages} 条`],
                   ["畸形消息", `${data.monitor.malformedMessages} 条`],

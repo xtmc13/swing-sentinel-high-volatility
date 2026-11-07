@@ -54,7 +54,7 @@ export interface MarketDataClient {
 }
 
 export interface MonitorCandleService {
-  start(symbols: string[], sourceGeneration: number): Promise<void>;
+  start(symbols: string[], sourceGeneration: number): Promise<unknown>;
   stop(): Promise<void>;
   ingest(trade: AggregateTradeInput): Promise<void>;
   handleReconnect(symbol: string): Promise<void>;
@@ -217,6 +217,47 @@ export class MarketMonitor {
   }
 
   start(symbols: string[]) {
+    const uniqueSymbols = [...new Set(symbols.map((symbol) => symbol.toUpperCase()))].sort();
+    const sourceChanged = this.source !== this.client.dataSource
+      || this.runSourceGeneration !== this.client.sourceGeneration;
+    if (this.running && !sourceChanged) {
+      const selected = new Set(uniqueSymbols);
+      const previous = new Set(this.states.keys());
+      if (selected.size === previous.size && [...selected].every(symbol => previous.has(symbol))) return;
+      const generation = this.generation;
+      const removed = new Set([...previous].filter(symbol => !selected.has(symbol)));
+      const affectedGroups = [...this.groups].filter(group => group.symbols.some(symbol => removed.has(symbol)));
+      const reopened = new Set<string>();
+      for (const group of affectedGroups) {
+        for (const symbol of group.symbols) if (!removed.has(symbol)) reopened.add(symbol);
+        group.retired = true;
+        group.open = false;
+        if (group.reconnectTimer) clearTimeout(group.reconnectTimer);
+        group.reconnectTimer = null;
+        group.socket.close(1000, "monitor pool update");
+        this.groups.delete(group);
+      }
+      for (const symbol of removed) this.states.delete(symbol);
+      for (const symbol of uniqueSymbols) {
+        if (this.states.has(symbol)) continue;
+        this.states.set(symbol, this.createSymbolState(symbol));
+        reopened.add(symbol);
+      }
+      const changed = [...reopened].sort();
+      const symbolsPerConnection = Math.max(1, Math.floor(this.maxStreamsPerConnection / 3));
+      for (let offset = 0; offset < changed.length; offset += symbolsPerConnection) {
+        const group = changed.slice(offset, offset + symbolsPerConnection);
+        this.openConnection(group, "MARKET", false, generation);
+        this.openConnection(group, "PUBLIC", false, generation);
+      }
+      if (this.candleService) {
+        void this.candleService.start(uniqueSymbols, this.runSourceGeneration).then(() => {
+          this.refreshRestoredFormingCandles(generation, uniqueSymbols);
+        }).catch((error) => this.onCandleFailure(generation, null, error));
+      }
+      return;
+    }
+
     this.retire(false);
     this.states.clear();
     this.reconnects = 0;
@@ -232,28 +273,7 @@ export class MarketMonitor {
     this.sourceHealthy = true;
     this.running = true;
     const generation = this.generation;
-    const uniqueSymbols = [...new Set(symbols.map((symbol) => symbol.toUpperCase()))];
-    for (const symbol of uniqueSymbols) {
-      this.states.set(symbol, {
-        symbol,
-        connected: false,
-        links: { PUBLIC: false, MARKET: false },
-        transportReason: "等待行情",
-        candleError: null,
-        stableSince: null,
-        snapshot: null,
-        oneMinute: null,
-        reconnects: 0,
-        messages: 0,
-        missedMessages: null,
-        lastTradeAt: null,
-        lastRecoveryAt: null,
-        lastMessageAt: null,
-        latencyTotalMs: 0,
-        latencySamples: 0,
-        maxLatencyMs: null,
-      });
-    }
+    for (const symbol of uniqueSymbols) this.states.set(symbol, this.createSymbolState(symbol));
 
     if (this.candleService) {
       const lifecycle = uniqueSymbols.length > 0
@@ -272,6 +292,28 @@ export class MarketMonitor {
     if (this.restPollIntervalMs > 0) {
       this.restTimer = setInterval(() => void this.recoverDegraded(), this.restPollIntervalMs);
     }
+  }
+
+  private createSymbolState(symbol: string): SymbolState {
+    return {
+      symbol,
+      connected: false,
+      links: { PUBLIC: false, MARKET: false },
+      transportReason: "等待行情",
+      candleError: null,
+      stableSince: null,
+      snapshot: null,
+      oneMinute: null,
+      reconnects: 0,
+      messages: 0,
+      missedMessages: null,
+      lastTradeAt: null,
+      lastRecoveryAt: null,
+      lastMessageAt: null,
+      latencyTotalMs: 0,
+      latencySamples: 0,
+      maxLatencyMs: null,
+    };
   }
 
   stop() {

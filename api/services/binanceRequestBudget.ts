@@ -88,6 +88,14 @@ interface WeightWindow {
   used: number;
 }
 
+export interface BinanceRequestBudgetTelemetry {
+  source: DataSource;
+  usedWeight: number;
+  weightLimit: number;
+  windowStartedAt: number;
+  windowMs: number;
+}
+
 function assertSource(source: DataSource): void {
   if (source !== "MAINNET" && source !== "TESTNET") throw new Error("Invalid Binance data source");
 }
@@ -233,6 +241,18 @@ export class BinanceRequestBudget {
     assertSource(source);
     const cooldown = await this.currentCooldown(source);
     return cooldown && cooldown.blockedUntil > this.now() ? cooldown : null;
+  }
+
+  getTelemetry(source: DataSource): BinanceRequestBudgetTelemetry {
+    assertSource(source);
+    const window = this.windows.get(source);
+    return {
+      source,
+      usedWeight: window?.used ?? 0,
+      weightLimit: this.weightLimitPerMinute,
+      windowStartedAt: window?.startedAt ?? this.now(),
+      windowMs: WINDOW_MS,
+    };
   }
 }
 

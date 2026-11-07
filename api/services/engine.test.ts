@@ -311,6 +311,7 @@ function harness(options: HarnessOptions = {}) {
     ...options.dependencies,
   };
   const engine = createTradingEngine(dependencies);
+  engine.markets = symbols.map(market);
   return {
     engine,
     candles,
@@ -1322,5 +1323,91 @@ describe("三态引擎编排", () => {
       if (previous) scope.__waveSentryAutomation = previous;
       else delete scope.__waveSentryAutomation;
     }
+  });
+
+  it("manual scans use the existing market snapshot without universe REST", async () => {
+    const getMarkets = vi.fn(async () => [market("BTCUSDT")]);
+    const h = harness({ dependencies: { getOpenPositions: vi.fn(async () => []) } });
+    Object.assign(h.engine, { markets: [market("BTCUSDT")] });
+    const localEngine = createTradingEngine({
+      now: () => START,
+      market: {
+        dataSource: "MAINNET", sourceGeneration: 0, isConnected: true,
+        getMarkets,
+        getMarketSnapshot: vi.fn(), getCandles: vi.fn(), getBaselineCandles: vi.fn(),
+      },
+      candles: h.candles as never,
+      monitor: h.monitor,
+      getSettings: async () => h.settings,
+      getOpenPositions: async () => [],
+      getAccountSnapshot: async () => account,
+      saveEquitySnapshot: async () => undefined,
+      manageOpenPositions: async () => undefined,
+      getVolatilityState: async () => null,
+      saveVolatilityState: async () => undefined,
+      addEvent: async () => undefined,
+      riskData: async () => normalRiskData,
+      analyzeMarket: async (item, _settings, context) => opportunity(item.symbol, context?.now ?? START, 0),
+      openPaperPosition: async () => ({ ok: false, reason: "diagnostic only" }),
+      concurrency: 1,
+    });
+    localEngine.markets = [market("BTCUSDT")];
+
+    await localEngine.scan(true);
+
+    expect(getMarkets).not.toHaveBeenCalled();
+  });
+
+  it("refreshes the eligible universe only on the low-frequency budgeted schedule", async () => {
+    const getMarkets = vi.fn(async () => [market("BTCUSDT")]);
+    const h = harness();
+    const scheduled = createTradingEngine({
+      now: h.engine["deps"].now,
+      market: {
+        dataSource: "MAINNET", sourceGeneration: 0, isConnected: true,
+        getMarkets,
+        getMarketSnapshot: vi.fn(), getCandles: vi.fn(), getBaselineCandles: vi.fn(),
+      },
+      candles: h.candles as never,
+      monitor: h.monitor,
+      getSettings: async () => h.settings,
+      getOpenPositions: async () => [],
+      getAccountSnapshot: async () => account,
+      saveEquitySnapshot: async () => undefined,
+      manageOpenPositions: async () => undefined,
+      getVolatilityState: async () => null,
+      saveVolatilityState: async () => undefined,
+      addEvent: async () => undefined,
+      riskData: async () => normalRiskData,
+      analyzeMarket: async () => { throw new Error("not used"); },
+      openPaperPosition: async () => ({ ok: false, reason: "not used" }),
+      concurrency: 1,
+    });
+
+    await scheduled.tick();
+    expect(getMarkets).toHaveBeenCalledTimes(1);
+    h.advance(299_999);
+    await scheduled.tick();
+    expect(getMarkets).toHaveBeenCalledTimes(1);
+    h.advance(1);
+    await scheduled.tick();
+    expect(getMarkets).toHaveBeenCalledTimes(2);
+  });
+
+  it("sorts the scan/open-position union so reordering does not restart monitoring", async () => {
+    let positions = [position("ETHUSDT")];
+    const h = harness({
+      symbols: ["SOLUSDT", "BTCUSDT"],
+      dependencies: { getOpenPositions: async () => positions },
+    });
+
+    await h.engine.refreshMarkets();
+    expect(h.monitoredSymbols[0]).toEqual(["BTCUSDT", "ETHUSDT", "SOLUSDT"]);
+    positions = [position("ETHUSDT"), position("BTCUSDT")];
+    await h.engine.refreshMarkets();
+    expect(h.monitorStarts()).toBe(1);
+    positions = [];
+    await h.engine.refreshMarkets();
+    expect(h.monitoredSymbols.at(-1)).toEqual(["BTCUSDT", "SOLUSDT"]);
   });
 });

@@ -457,6 +457,13 @@ export interface DashboardData {
   marketQuality: Record<string, MarketQuality>;
   candleHealth: CandleHealth[];
   restCooldown: RestCooldown | null;
+  restBudget: {
+    source: DataSource;
+    usedWeight: number;
+    weightLimit: number;
+    windowStartedAt: number;
+    windowMs: number;
+  };
   portfolioRisk: PortfolioRiskSnapshot;
   monitor: WebSocketHealthMetrics;
   execution: ExecutionStatus;

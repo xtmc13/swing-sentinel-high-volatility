@@ -66,10 +66,11 @@ async function dashboard(): Promise<DashboardData> {
   if (!engine.markets.length) {
     try { await engine.refreshMarkets(); } catch { /* the dashboard remains available in degraded mode */ }
   }
-  const [tradeRows, orderRows, eventRows, equityRows, execution, initialAccount, restCooldown] = await Promise.all([
+  const [tradeRows, orderRows, eventRows, equityRows, execution, initialAccount, restCooldown, restBudget] = await Promise.all([
     getRecentTrades(), getRecentOrders(),
     getRecentEvents(), getEquityHistory(), executionCoordinator.dashboard(), getAccount(),
     binanceRequestBudget.getCooldown(binance.dataSource),
+    Promise.resolve(binanceRequestBudget.getTelemetry(binance.dataSource)),
   ]);
   const { account, positions, settings } = execution;
   const observability = engine.getDashboardObservability();
@@ -110,6 +111,7 @@ async function dashboard(): Promise<DashboardData> {
     marketQuality: observability.quality,
     candleHealth: candleService.getHealth(),
     restCooldown,
+    restBudget,
     portfolioRisk: {
       totalRisk: currentPortfolioRisk.totalRisk,
       totalRiskPct: currentPortfolioRisk.totalRiskPct,

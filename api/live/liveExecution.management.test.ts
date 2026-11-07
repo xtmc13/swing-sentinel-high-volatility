@@ -22,6 +22,7 @@ function harness(
   const placed: PlaceOrderRequest[] = [];
   const alerts: string[] = [];
   const positionSeed = { ...seed, accountModeFingerprint: accountMode.fingerprint };
+  let settingsCalls = 0;
   let remoteMark = mark;
   const remote: BinancePositionRisk = {
     symbol: "BTCUSDT", positionSide: accountMode.dualSide ? "LONG" : "BOTH",
@@ -64,7 +65,10 @@ function harness(
     gateway,
     workerId: "worker",
     now: () => NOW,
-    getSettings: async () => ({ ...DEFAULT_SETTINGS, executionMode: "LIVE_MAINNET", leverageMode: "FIXED", fixedLeverage: 5, dailyLossLimitPct: 1 }),
+    getSettings: async () => {
+      settingsCalls += 1;
+      return { ...DEFAULT_SETTINGS, executionMode: "LIVE_MAINNET", leverageMode: "FIXED", fixedLeverage: 5, dailyLossLimitPct: 1 };
+    },
     accounting: { listLedgerEntries: async () => [] },
     dailyRisk: {
       evaluate: async (dayKey: string, equity: number, dailyLossLimitPct: number) => {
@@ -85,6 +89,7 @@ function harness(
   });
   return {
     adapter, store, placed, remote, gateway, alerts, positionSeed,
+    settingsCalls: () => settingsCalls,
     setMark: (value: string) => { remoteMark = value; },
     protect: () => {
       store.addOrder({
@@ -592,5 +597,101 @@ describe("signed LIVE account and position management", () => {
     expect(h.placed.filter((order) => order.type === "MARKET")).toHaveLength(1);
     expect(await h.store.getPosition(seed.id)).toMatchObject({ exitPending: true, stopPrice: "95" });
     expect(queries).toBe(0);
+  });
+
+  it("coalesces slow trailing-stop replacements to the latest price with cached settings", async () => {
+    const h = harness();
+    await h.open();
+    h.protect();
+    const cancel = h.gateway.cancelOrder;
+    let release!: () => void;
+    let started!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const cancelling = new Promise<void>((resolve) => { started = resolve; });
+    let paused = false;
+    h.gateway.cancelOrder = async (request) => {
+      if (!paused) {
+        paused = true;
+        started();
+        await gate;
+      }
+      return cancel(request);
+    };
+
+    const first = h.adapter.onRiskPrice("BTCUSDT", 106, NOW, 0);
+    await cancelling;
+    const second = h.adapter.onRiskPrice("BTCUSDT", 110.004, NOW, 0);
+    const third = h.adapter.onRiskPrice("BTCUSDT", 110.904, NOW, 0);
+    release();
+    await Promise.all([first, second, third]);
+
+    const replacements = h.placed.filter(order => order.type === "STOP_MARKET");
+    expect(replacements).toHaveLength(2);
+    expect(replacements.at(-1)?.stopPrice).toBe("104.5");
+    expect(h.settingsCalls()).toBeLessThanOrEqual(2);
+    expect(await h.store.getPosition(seed.id)).toMatchObject({ stopPrice: "104.5" });
+  });
+
+  it("preserves a close intent arriving behind a blocked trailing replacement", async () => {
+    const h = harness();
+    await h.open();
+    h.protect();
+    const cancel = h.gateway.cancelOrder;
+    let release!: () => void;
+    let started!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const cancelling = new Promise<void>((resolve) => { started = resolve; });
+    let paused = false;
+    h.gateway.cancelOrder = async (request) => {
+      if (!paused) {
+        paused = true;
+        started();
+        await gate;
+      }
+      return cancel(request);
+    };
+
+    const first = h.adapter.onRiskPrice("BTCUSDT", 106, NOW, 0);
+    await cancelling;
+    const closing = h.adapter.onRiskPrice("BTCUSDT", 111, NOW, 0);
+    const obsoleteTrailing = h.adapter.onRiskPrice("BTCUSDT", 110.004, NOW, 0);
+    release();
+    await Promise.all([first, closing, obsoleteTrailing]);
+
+    expect(h.placed.filter(order => order.type === "MARKET" && order.reduceOnly)).toHaveLength(1);
+    expect(h.placed.filter(order => order.type === "STOP_MARKET")).toHaveLength(1);
+    expect(await h.store.getPosition(seed.id)).toMatchObject({ exitPending: true });
+  });
+
+  it("does not let delayed initial hydration overwrite a newer private close", async () => {
+    const h = harness();
+    await h.open();
+    const listOpenPositions = h.store.listOpenPositions.bind(h.store);
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    h.store.listOpenPositions = async () => {
+      const stale = await listOpenPositions();
+      await gate;
+      return stale;
+    };
+
+    const hydrating = h.adapter.localPositions();
+    await new Promise(resolve => setImmediate(resolve));
+    h.store.addOrder({
+      id: "close-row", intentId: seed.id, clientOrderId: "close-private", exchangeOrderId: "9",
+      symbol: seed.symbol, side: seed.side, positionSide: seed.positionSide, entrySemantics: "REDUCE",
+      accountModeFingerprint: seed.accountModeFingerprint, type: "MARKET", status: "NEW", price: "100",
+      stopPrice: null, originalQuantity: "1", executedQuantity: "0", averagePrice: "0", commission: "0",
+      reduceOnly: true, createdAt: NOW,
+    });
+    await h.adapter.machine.handleFill("close-private", {
+      exchangeTradeId: "private-close", exchangeOrderId: "9", symbol: "BTCUSDT", side: "SELL",
+      positionSide: "BOTH", price: "100", quantity: "1", commission: "0", commissionAsset: "USDT",
+      realizedPnl: "0", isMaker: false, executedAt: NOW,
+    }, h.positionSeed);
+    release();
+
+    await expect(hydrating).resolves.toEqual([]);
+    expect(await h.adapter.localPositions()).toEqual([]);
   });
 });

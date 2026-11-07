@@ -272,15 +272,23 @@ async fn oversized_rate_limit_body_keeps_rust_locally_blocked() {
     let binance_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let binance_address = binance_listener.local_addr().unwrap();
     let cooldown_server = tokio::spawn(async move {
-        let (mut socket, _) = cooldown_listener.accept().await.unwrap();
-        let mut request = [0; 2048];
-        let _ = socket.read(&mut request).await.unwrap();
-        socket
-            .write_all(
-                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnull",
-            )
-            .await
-            .unwrap();
+        for index in 0..2 {
+            let (mut socket, _) = cooldown_listener.accept().await.unwrap();
+            let mut request = [0; 2048];
+            let _ = socket.read(&mut request).await.unwrap();
+            let body = if index == 0 { "null" } else { "{}" };
+            socket
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+        }
     });
     let binance_server = tokio::spawn(async move {
         let (mut socket, _) = binance_listener.accept().await.unwrap();

@@ -42,6 +42,7 @@ import {
   type MomentumStateStore,
 } from "./momentumState";
 import { DrizzleLiveOrderStore } from "../live/drizzleLiveOrderStore";
+import { livePositionView } from "../live/liveExecution";
 import { DrizzleReconciliationStore } from "../live/reconciliation";
 import { readLiveOperations, type LiveOperations } from "../live/liveOperations";
 import {
@@ -104,6 +105,7 @@ export interface ExecutionCoordinatorDependencies {
   paper?: ExecutionAdapter;
   live?: ExecutionAdapter;
   getLiveAdapter?: (humanApproved?: boolean) => Promise<ExecutionAdapter | null>;
+  localLivePositions?: () => Promise<PositionView[]>;
   getSettings?: () => Promise<TradingSettings>;
   saveSettings?: (settings: TradingSettings) => Promise<void>;
   getLiveControls?: () => Promise<LiveControls>;
@@ -178,6 +180,11 @@ async function defaultOutstandingRisk(positionViews: Promise<PositionView[]>): P
   };
 }
 
+async function defaultLocalLivePositions(now: number): Promise<PositionView[]> {
+  const rows = await new DrizzleLiveOrderStore(getDb()).listOpenPositions();
+  return rows.map(position => livePositionView(position, now, true));
+}
+
 async function defaultDatabaseOutstandingRisk(): Promise<OutstandingExecutionRisk> {
   const db = getDb();
   const [paperRows, liveRows, counts] = await Promise.all([
@@ -193,6 +200,7 @@ export class ExecutionCoordinator {
   private readonly dependencies: ExecutionCoordinatorDependencies;
   private openSwitchTail: Promise<void> = Promise.resolve();
   private lastMomentumFrame: MomentumFeatureFrame | null = null;
+  private riskSettingsCache: { loadedAt: number; value: TradingSettings } | null = null;
   private readonly exhaustionEvents = new Set<string>();
   private readonly protectionCloseEvents = new Set<string>();
 
@@ -218,6 +226,15 @@ export class ExecutionCoordinator {
 
   private settings() {
     return (this.dependencies.getSettings ?? getSettings)();
+  }
+
+  private async riskSettings(): Promise<TradingSettings> {
+    if (this.riskSettingsCache && this.now() - this.riskSettingsCache.loadedAt < 250) {
+      return this.riskSettingsCache.value;
+    }
+    const value = await this.settings();
+    this.riskSettingsCache = { loadedAt: this.now(), value };
+    return value;
   }
 
   private async credentialsConfigured(): Promise<boolean> {
@@ -264,7 +281,7 @@ export class ExecutionCoordinator {
 
   async onRiskPrice(symbol: string, price: number, eventTime: number, sourceGeneration: number): Promise<void> {
     const normalized = symbol.toUpperCase();
-    const settings = await this.settings();
+    const settings = await this.riskSettings();
     if (!Number.isFinite(price) || price <= 0 || !Number.isSafeInteger(eventTime) || eventTime < 0
       || eventTime > this.now() || this.now() - eventTime > settings.bookStaleSeconds * 1000
       || sourceGeneration !== (this.dependencies.market?.sourceGeneration ?? 0)) return;
@@ -517,7 +534,15 @@ export class ExecutionCoordinator {
   }
 
   async positions(): Promise<PositionView[]> {
-    return (await this.adapter(await this.settings())).positions();
+    const live = this.dependencies.live;
+    const localLive = this.dependencies.localLivePositions
+      ?? (live ? () => live.localPositions?.() ?? live.positions() : undefined);
+    const [paperPositions, livePositions] = await Promise.all([
+      this.paper.localPositions?.() ?? this.paper.positions(),
+      (localLive ?? (async () => []))(),
+    ]);
+    return [...new Map([...paperPositions, ...livePositions].map(position => [position.id, position])).values()]
+      .sort((left, right) => left.symbol.localeCompare(right.symbol) || left.id.localeCompare(right.id));
   }
 
   async snapshot(): Promise<ExecutionSnapshot> {
@@ -761,6 +786,7 @@ export const executionCoordinator = createExecutionCoordinator({
   market: binance,
   candles: candleService,
   getLiveAdapter: (humanApproved) => productionLiveRuntime.getLiveAdapter(humanApproved),
+  localLivePositions: () => defaultLocalLivePositions(Date.now()),
   runLivePreflight: (humanApproved) => productionLiveRuntime.runLivePreflight(humanApproved),
   stopLive: () => productionLiveRuntime.stop(),
   credentialsConfigured: async () => (

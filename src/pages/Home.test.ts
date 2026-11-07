@@ -9,6 +9,7 @@ const view = vi.hoisted(() => ({
   dailyLocked: false,
   scanError: null as { message: string } | null,
   restCooldown: null as { blockedUntil: number; reason: string } | null,
+  restBudget: null as { usedWeight: number; weightLimit: number; windowStartedAt: number; windowMs: number } | null,
 }));
 
 vi.mock("@/components/terminal-context", () => ({
@@ -16,6 +17,7 @@ vi.mock("@/components/terminal-context", () => ({
     data: {
       source: "MAINNET",
       restCooldown: view.restCooldown,
+      restBudget: view.restBudget,
       lastScanAt: null,
       settings: { ...DEFAULT_SETTINGS, executionMode: view.executionMode },
       account: {
@@ -74,6 +76,7 @@ describe("Home 主账户指标", () => {
     view.dailyLocked = false;
     view.scanError = null;
     view.restCooldown = null;
+    view.restBudget = null;
   });
 
   it.each(["PAPER", "LIVE_MAINNET"] as const)("%s 使用统一的账户权益标签", (executionMode) => {
@@ -126,5 +129,15 @@ describe("Home 主账户指标", () => {
     expect(html).toContain("00:02:00");
     expect(html).toContain("未检测");
     expect(html).not.toContain("丢包</dt><dd class=\"mt-1\">0 条");
+  });
+
+  it("shows the actual REST used-weight limit and one-minute budget window", () => {
+    view.restBudget = { usedWeight: 321, weightLimit: 1920, windowStartedAt: Date.UTC(2026, 0, 1), windowMs: 60_000 };
+
+    const html = renderToStaticMarkup(createElement(Home));
+
+    expect(html).toContain("REST 权重");
+    expect(html).toContain("321/1920");
+    expect(html).toContain("60s");
   });
 });

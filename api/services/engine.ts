@@ -161,6 +161,7 @@ export class TradingEngine {
   private readonly swingCloseInFlight = new Set<string>();
   private readonly processedSwingCloses = new Set<string>();
   private lastPositionCheck = 0;
+  private lastUniverseRefresh = 0;
   private generation = 0;
   private readonly symbolGenerations = new Map<string, number>();
   private monitorKey = "";
@@ -269,7 +270,7 @@ export class TradingEngine {
     const symbols = [...new Set([
       ...scanSymbols,
       ...openPositions.map((position) => position.symbol.toUpperCase()),
-    ])];
+    ])].sort();
     const key = `${this.deps.market.dataSource}:${this.deps.market.sourceGeneration}:${symbols.join(",")}`;
     if (key !== this.monitorKey) {
       if (symbols.length > 0) this.deps.monitor.start(symbols);
@@ -284,7 +285,16 @@ export class TradingEngine {
     this.markets = await this.deps.market.getMarkets(settings);
     const sourceChanged = await this.syncMonitor(settings);
     if (sourceChanged) await this.reevaluateRisk(this.candidates(settings).map((item) => item.symbol));
+    this.lastUniverseRefresh = this.deps.now();
     return this.markets;
+  }
+
+  private async refreshUniverseIfDue() {
+    if (!this.markets.length || this.deps.now() - this.lastUniverseRefresh >= 300_000) {
+      await this.refreshMarkets();
+      return true;
+    }
+    return false;
   }
 
   getDashboardObservability() {
@@ -464,7 +474,7 @@ export class TradingEngine {
 
     let market = this.markets.find((item) => item.symbol === candidate.symbol);
     if (!market) {
-      await this.refreshMarkets();
+      await this.refreshUniverseIfDue();
       market = this.markets.find((item) => item.symbol === candidate.symbol);
     }
     if (!market) return { ok: false, reason: "动量候选合约不在当前市场" };
@@ -618,7 +628,10 @@ export class TradingEngine {
     this.discardOpportunities();
     try {
       const settings = await this.deps.getSettings();
-      await this.refreshMarkets();
+      if (!this.markets.length) {
+        throw new ManualScanNotReadyError("BOOTSTRAPPING", ["本地合约快照为空，等待低频预算刷新"]);
+      }
+      await this.syncMonitor(settings);
       const candidates = this.candidates(settings);
       const symbols = candidates.map((item) => item.symbol);
       const notReady = symbols.map((symbol) => this.deps.candles.getHealth(symbol))
@@ -689,8 +702,7 @@ export class TradingEngine {
     this.ticking = true;
     try {
       const settings = await this.deps.getSettings();
-      if (!this.markets.length) await this.refreshMarkets();
-      else await this.syncMonitor(settings);
+      if (!await this.refreshUniverseIfDue()) await this.syncMonitor(settings);
 
       const protectedMode = !this.sourceHealthy()
         || [...this.states.values()].some((item) => item.mode !== "NORMAL");

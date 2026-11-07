@@ -697,6 +697,7 @@ describe("mainnet live execution adapter", () => {
     const momentumStore = new InMemoryMomentumStateStore();
     const coordinator = createExecutionCoordinator({
       live: h.adapter,
+      paper: { localPositions: async () => [] } as never,
       momentumStore,
       getSettings: async () => settings,
       getLiveControls: async () => ({ armed: true }),

@@ -129,7 +129,7 @@ export default function MarketChart({ symbol, market, interval, onIntervalChange
         <span>24H 成交额 <b className="font-normal text-[#c5d0df]">{formatCompact(market?.quoteVolume ?? 0)}</b></span>
         <span className="ml-auto"><i className="mr-1 inline-block h-[2px] w-3 bg-[#22d3ee] align-middle" />EMA20 <i className="ml-3 mr-1 inline-block h-[2px] w-3 bg-[#fbbf24] align-middle" />EMA50 · 仅已收盘</span>
       </div>
-      <div className="flex flex-wrap gap-x-5 gap-y-2 border-b border-[#141f33] px-4 py-2 text-[9px] text-[#8290aa]" aria-live="polite">
+      <div className="flex flex-wrap gap-x-5 gap-y-2 border-b border-[#141f33] px-4 py-2 text-[9px] text-[#8290aa]">
         <span>本地K线 <b className={`font-normal ${health?.state === "LIVE_STREAMING" ? "data-live" : "data-warning"}`}>{health?.state ?? "0"}</b></span>
         <span>当前周期 <b className="font-normal text-[#c5d0df]">{interval} · {forming ? "FORMING · 未收盘" : health ? health.state === "LIVE_STREAMING" ? "等待 forming 成交" : "未就绪" : "0"}</b></span>
         <span>最近收盘 <b className="font-normal text-[#c5d0df]">{formatPrice(lastClosed?.close ?? 0)} · {lastClosed ? `${formatTime(new Date(lastClosed.closeTime))} UTC` : "0"}</b></span>

@@ -50,6 +50,8 @@ export interface CandleServiceOptions {
   historyLimits?: Partial<Record<CandleInterval, number>>;
   comparisonTolerance?: number;
   closeCheckIntervalMs?: number;
+  maxBufferedTrades?: number;
+  recoveryBackoffMs?: number;
 }
 
 export interface CandleHealth {
@@ -96,6 +98,8 @@ interface SymbolRuntime {
   lastReconciledTime: number | null;
   recoveryCount: number;
   transition: number;
+  retryNotBefore: number;
+  unverifiedInitial: Map<CandleInterval, Set<number>>;
   queue: Promise<void>;
   pending: Set<Promise<void>>;
 }
@@ -127,6 +131,8 @@ export class CandleService {
   private readonly historyLimits: Record<CandleInterval, number>;
   private readonly comparisonTolerance: number;
   private readonly closeCheckIntervalMs: number;
+  private readonly maxBufferedTrades: number;
+  private readonly recoveryBackoffMs: number;
   private readonly runtimes = new Map<string, SymbolRuntime>();
   private readonly listeners = new Set<ClosedCandleListener>();
   private readonly listenerContext = new AsyncLocalStorage<SymbolRuntime>();
@@ -140,6 +146,8 @@ export class CandleService {
     this.historyLimits = { ...DEFAULT_HISTORY_LIMITS, ...options.historyLimits };
     this.comparisonTolerance = options.comparisonTolerance ?? 1e-8;
     this.closeCheckIntervalMs = options.closeCheckIntervalMs ?? 1000;
+    this.maxBufferedTrades = options.maxBufferedTrades ?? 10_000;
+    this.recoveryBackoffMs = options.recoveryBackoffMs ?? 5_000;
     for (const limit of Object.values(this.historyLimits)) {
       if (!Number.isSafeInteger(limit) || limit < 2) throw new Error("Candle history limits must be at least two");
     }
@@ -149,57 +157,110 @@ export class CandleService {
     if (!Number.isSafeInteger(this.closeCheckIntervalMs) || this.closeCheckIntervalMs < 1) {
       throw new Error("Candle close check interval must be positive");
     }
+    if (!Number.isSafeInteger(this.maxBufferedTrades) || this.maxBufferedTrades < 1) {
+      throw new Error("Candle recovery buffer must be positive");
+    }
+    if (!Number.isSafeInteger(this.recoveryBackoffMs) || this.recoveryBackoffMs < 1) {
+      throw new Error("Candle recovery backoff must be positive");
+    }
   }
 
-  async start(symbols: string[], sourceGeneration: number): Promise<void> {
-    const uniqueSymbols = [...new Set(symbols)];
+  private createRuntime(symbol: string, sourceGeneration: number, runId: number): SymbolRuntime {
+    return {
+      symbol,
+      source: this.client.dataSource,
+      sourceGeneration,
+      runId,
+      state: "BOOTSTRAPPING",
+      errorReason: null,
+      aggregator: new CandleAggregator(this.client.dataSource, sourceGeneration),
+      closed: emptyClosed(),
+      forming: new Map(),
+      buffered: [],
+      lastTrade: null,
+      lastClosedTime: null,
+      lastReconciledTime: null,
+      recoveryCount: 0,
+      transition: 0,
+      retryNotBefore: 0,
+      unverifiedInitial: new Map(),
+      queue: Promise.resolve(),
+      pending: new Set(),
+    };
+  }
+
+  private ensureTimer(): void {
+    if (this.timer) return;
+    this.timer = setInterval(() => {
+      for (const runtime of this.runtimes.values()) {
+        if (runtime.state === "LIVE_STREAMING") {
+          void this.synchronize(runtime).catch(error => this.recordBackgroundFailure(runtime, error));
+        } else if (runtime.state === "RECOVERING" && this.now() >= runtime.retryNotBefore) {
+          void this.recoverScheduled(runtime).catch(error => this.recordBackgroundFailure(runtime, error));
+        }
+      }
+    }, this.closeCheckIntervalMs);
+    this.timer.unref?.();
+  }
+
+  async start(symbols: string[], sourceGeneration: number): Promise<CandleHealth[]> {
+    const uniqueSymbols = [...new Set(symbols)].sort();
     if (uniqueSymbols.some(symbol => !symbol || symbol.length > 24)) throw new Error("Invalid candle symbol");
     if (!Number.isSafeInteger(sourceGeneration) || sourceGeneration < 0
       || sourceGeneration !== this.client.sourceGeneration) {
       throw new Error("Candle source generation does not match the REST client");
     }
+    if (uniqueSymbols.length === 0) {
+      await this.stop();
+      return [];
+    }
 
-    const stopping = this.stop();
-    const runId = this.runId;
-    const startedRuntimes = uniqueSymbols.map(symbol => {
-      const runtime: SymbolRuntime = {
-        symbol,
-        source: this.client.dataSource,
-        sourceGeneration,
-        runId,
-        state: "BOOTSTRAPPING",
-        errorReason: null,
-        aggregator: new CandleAggregator(this.client.dataSource, sourceGeneration),
-        closed: emptyClosed(),
-        forming: new Map(),
-        buffered: [],
-        lastTrade: null,
-        lastClosedTime: null,
-        lastReconciledTime: null,
-        recoveryCount: 0,
-        transition: 0,
-        queue: Promise.resolve(),
-        pending: new Set(),
-      };
+    const fullRestart = this.timer === null || [...this.runtimes.values()].some(runtime =>
+      runtime.source !== this.client.dataSource || runtime.sourceGeneration !== sourceGeneration
+    );
+    if (fullRestart) {
+      const stopping = this.stop();
+      const runId = this.runId;
+      const started = uniqueSymbols.map(symbol => {
+        const runtime = this.createRuntime(symbol, sourceGeneration, runId);
+        this.runtimes.set(symbol, runtime);
+        return runtime;
+      });
+      await stopping;
+      if (runId !== this.runId) return [];
+      this.ensureTimer();
+      await Promise.allSettled(started.map(runtime =>
+        this.enqueue(runtime, () => this.restore(runtime, null, true, 0))
+      ));
+      return started.map(runtime => this.health(runtime));
+    }
+
+    const selected = new Set(uniqueSymbols);
+    const removed = [...this.runtimes.values()].filter(runtime => !selected.has(runtime.symbol));
+    for (const runtime of removed) {
+      runtime.state = "STOPPED";
+      runtime.errorReason = null;
+      runtime.buffered = [];
+      runtime.transition += 1;
+    }
+    await Promise.all(removed.map(async runtime => {
+      await Promise.allSettled([...runtime.pending]);
+      await this.repository.saveCursorAndBars(
+        runtime.source, runtime.symbol, this.cursor(runtime, "STOPPED"), [],
+      );
+      if (this.runtimes.get(runtime.symbol) === runtime) this.runtimes.delete(runtime.symbol);
+    }));
+
+    const added = uniqueSymbols.filter(symbol => !this.runtimes.has(symbol)).map(symbol => {
+      const runtime = this.createRuntime(symbol, sourceGeneration, this.runId);
       this.runtimes.set(symbol, runtime);
       return runtime;
     });
-    await stopping;
-    if (runId !== this.runId) return;
-    this.timer = setInterval(() => {
-      for (const runtime of this.runtimes.values()) {
-        if (runtime.state === "LIVE_STREAMING") {
-          void this.synchronize(runtime).catch(error => this.recordBackgroundFailure(runtime, error));
-        }
-      }
-    }, this.closeCheckIntervalMs);
-    this.timer.unref?.();
-
-    const results = await Promise.allSettled(startedRuntimes.map(runtime =>
+    this.ensureTimer();
+    await Promise.allSettled(added.map(runtime =>
       this.enqueue(runtime, () => this.restore(runtime, null, true, 0))
     ));
-    const failed = results.find((result): result is PromiseRejectedResult => result.status === "rejected");
-    if (failed) throw failed.reason;
+    return uniqueSymbols.map(symbol => this.getHealth(symbol));
   }
 
   async stop(): Promise<void> {
@@ -236,24 +297,43 @@ export class CandleService {
     if (errors.length > 0) throw new AggregateError(errors, "Candle shutdown encountered failures");
   }
 
+  private assertTradeInput(runtime: SymbolRuntime, trade: AggregateTradeInput): void {
+    if (trade.source !== runtime.source || trade.sourceGeneration !== runtime.sourceGeneration) {
+      throw new Error("Trade source or generation does not match the active candle source");
+    }
+    if (!Number.isSafeInteger(trade.aggregateTradeId) || trade.aggregateTradeId < 0
+      || !Number.isSafeInteger(trade.tradeTime) || trade.tradeTime < 0
+      || !Number.isSafeInteger(trade.eventTime) || trade.eventTime < 0
+      || !Number.isFinite(trade.price) || trade.price <= 0
+      || !Number.isFinite(trade.quantity) || trade.quantity <= 0) {
+      throw new CandleAggregationError("INVALID_TRADE", "Trade contains invalid identity, time, price or quantity");
+    }
+  }
+
+  private bufferTrade(runtime: SymbolRuntime, trade: AggregateTradeInput): void {
+    if (runtime.buffered.length >= this.maxBufferedTrades) {
+      runtime.buffered.shift();
+      runtime.errorReason = "Recovery buffer limit reached; closed bars require authoritative REST repair";
+      runtime.retryNotBefore = Math.min(runtime.retryNotBefore, this.now());
+    }
+    runtime.buffered.push({ ...trade });
+  }
+
   async ingest(trade: AggregateTradeInput): Promise<void> {
     const runtime = this.runtimes.get(trade.symbol);
     if (!runtime) throw new Error(`Candle symbol ${trade.symbol} is not started`);
     if (runtime.state === "STOPPED") throw new CandleNotReadyError(trade.symbol, "STOPPED");
-    if (trade.source !== runtime.source || trade.sourceGeneration !== runtime.sourceGeneration) {
-      const error = new Error("Trade source or generation does not match the active candle source");
-      await this.fail(runtime, error);
-      throw error;
-    }
+    this.assertTradeInput(runtime, trade);
     if (runtime.state === "BOOTSTRAPPING" || runtime.state === "RECOVERING") {
-      runtime.buffered.push({ ...trade });
+      this.bufferTrade(runtime, trade);
       return;
     }
 
     await this.enqueue(runtime, async () => {
       if (runtime.state === "STOPPED") throw new CandleNotReadyError(trade.symbol, "STOPPED");
+      this.assertTradeInput(runtime, trade);
       if (runtime.state !== "LIVE_STREAMING") {
-        runtime.buffered.push({ ...trade });
+        this.bufferTrade(runtime, trade);
         return;
       }
       if (runtime.lastClosedTime !== null && trade.tradeTime <= runtime.lastClosedTime) {
@@ -277,6 +357,10 @@ export class CandleService {
           await this.recoverInline(runtime, error.message, trade.tradeTime);
           return;
         }
+        if (error instanceof CandleAggregationError
+          && (error.code === "INVALID_TRADE" || error.code === "STALE_SOURCE")) {
+          throw error;
+        }
         if (error instanceof CandleAggregationError) {
           await this.fail(runtime, error);
           throw error;
@@ -292,6 +376,7 @@ export class CandleService {
     if (runtime.state === "STOPPED") throw new CandleNotReadyError(symbol, "STOPPED");
     runtime.state = "RECOVERING";
     runtime.errorReason = "WebSocket reconnected; validating the candle seam";
+    runtime.retryNotBefore = 0;
     runtime.recoveryCount += 1;
     const transition = ++runtime.transition;
     const from = runtime.lastClosedTime === null ? null : runtime.lastClosedTime + 1;
@@ -374,6 +459,15 @@ export class CandleService {
         }
         runtime.lastReconciledTime = this.now();
       } catch (error) {
+        if (error instanceof Error && /Candle mismatch/.test(error.message)) {
+          runtime.state = "RECOVERING";
+          runtime.errorReason = error.message;
+          runtime.retryNotBefore = 0;
+          runtime.recoveryCount += 1;
+          const transition = ++runtime.transition;
+          await this.restore(runtime, startTime, false, transition);
+          return;
+        }
         await this.fail(runtime, error);
         throw error;
       }
@@ -439,11 +533,19 @@ export class CandleService {
       && runtime.state !== "STOPPED" && runtime.transition === transition;
   }
 
+  private recoveryDelay(error: unknown): number {
+    const blockedUntil = typeof error === "object" && error !== null && "blockedUntil" in error
+      ? Number(error.blockedUntil) : Number.NaN;
+    return Math.max(this.now() + this.recoveryBackoffMs,
+      Number.isSafeInteger(blockedUntil) && blockedUntil >= 0 ? blockedUntil : 0);
+  }
+
   private async fail(runtime: SymbolRuntime, error: unknown): Promise<void> {
     if (runtime.runId !== this.runId || runtime.state === "STOPPED") return;
     const message = error instanceof Error ? error.message : String(error);
     runtime.state = "RECOVERING";
     runtime.errorReason = message;
+    runtime.retryNotBefore = this.recoveryDelay(error);
     try {
       await this.repository.saveCursorAndBars(
         runtime.source, runtime.symbol, this.cursor(runtime, "RECOVERING"), [],
@@ -460,14 +562,25 @@ export class CandleService {
     runtime.state = "RECOVERING";
     const message = runtime.errorReason ?? (error instanceof Error ? error.message : String(error));
     runtime.errorReason = `Background close failed: ${message}`;
+    runtime.retryNotBefore = this.recoveryDelay(error);
   }
 
   private async recoverInline(runtime: SymbolRuntime, reason: string, from: number): Promise<void> {
     runtime.state = "RECOVERING";
     runtime.errorReason = reason;
+    runtime.retryNotBefore = 0;
     runtime.recoveryCount += 1;
     const transition = ++runtime.transition;
     await this.restore(runtime, from, false, transition);
+  }
+
+  private async recoverScheduled(runtime: SymbolRuntime): Promise<void> {
+    if (runtime.state !== "RECOVERING" || this.now() < runtime.retryNotBefore) return;
+    runtime.retryNotBefore = this.now() + this.recoveryBackoffMs;
+    runtime.recoveryCount += 1;
+    const transition = ++runtime.transition;
+    const from = runtime.lastClosedTime === null ? null : runtime.lastClosedTime + 1;
+    await this.enqueue(runtime, () => this.restore(runtime, from, false, transition));
   }
 
   private async synchronize(runtime: SymbolRuntime): Promise<void> {
@@ -488,6 +601,21 @@ export class CandleService {
     const dueOneMinute = due.filter(update => update.interval === "1m")
       .sort((left, right) => right.candle.closeTime - left.candle.closeTime)[0];
     const nextLastClosed = dueOneMinute?.candle.closeTime ?? runtime.lastClosedTime;
+
+    const unverifiedDue = due.filter(update =>
+      runtime.unverifiedInitial.get(update.interval)?.has(openTime(update.candle))
+    );
+    if (unverifiedDue.length > 0) {
+      const from = Math.min(...unverifiedDue.map(update => openTime(update.candle)));
+      runtime.state = "RECOVERING";
+      runtime.errorReason = "Initial forming candle requires exact closed-bar REST parity";
+      runtime.retryNotBefore = 0;
+      runtime.recoveryCount += 1;
+      const transition = ++runtime.transition;
+      for (const update of due) runtime.forming.delete(update.interval);
+      await this.restore(runtime, from, false, transition);
+      return;
+    }
 
     let recoveryFrom: number | null = null;
     for (const interval of INTERVALS) {
@@ -606,6 +734,7 @@ export class CandleService {
           }
         }
 
+        let repaired = false;
         if (fetchFrom !== null) {
           const rest = await this.readConfirmedRange(
             runtime.symbol, interval, fetchFrom, latest + intervalMs - 1,
@@ -621,17 +750,13 @@ export class CandleService {
             const localBar = local.get(open);
             const restBar = rest.get(open);
             if (restBar) {
-              if (localBar && !this.sameCandle(localBar.candle, restBar)) {
-                throw new Error(`Candle mismatch at ${runtime.symbol} ${interval} ${open}`);
-              }
+              repaired ||= Boolean(localBar && !this.sameCandle(localBar.candle, restBar));
               local.set(open, {
                 symbol: runtime.symbol, interval, closed: true, synthetic: false, candle: copyCandle(restBar),
               });
             } else {
-              if (localBar && !localBar.synthetic) {
-                throw new Error(`Candle mismatch at ${runtime.symbol} ${interval} ${open}: REST omitted a traded local bar`);
-              }
               const synthetic = await this.proveEmpty(runtime.symbol, interval, open, available, now);
+              repaired ||= Boolean(localBar && !localBar.synthetic);
               local.set(open, synthetic);
               available.set(open, synthetic);
             }
@@ -643,12 +768,31 @@ export class CandleService {
           );
           if (!this.transitionCurrent(runtime, transition)) return;
           const restBar = seam.get(latest);
-          if (localBar.synthetic) {
-            if (restBar) throw new Error(`Candle mismatch at ${runtime.symbol} ${interval} ${latest}`);
-            const available = new Map(local);
+          const available = new Map(local);
+          if (restBar) {
+            repaired = !this.sameCandle(localBar.candle, restBar);
+            local.set(latest, {
+              symbol: runtime.symbol, interval, closed: true, synthetic: false, candle: copyCandle(restBar),
+            });
+          } else {
+            repaired = !localBar.synthetic;
             local.set(latest, await this.proveEmpty(runtime.symbol, interval, latest, available, now));
-          } else if (!restBar || !this.sameCandle(localBar.candle, restBar)) {
-            throw new Error(`Candle mismatch at ${runtime.symbol} ${interval} ${latest}`);
+          }
+        }
+
+        if (repaired) {
+          const verifyFrom = fetchFrom ?? latest;
+          const verification = await this.readConfirmedRange(
+            runtime.symbol, interval, verifyFrom, latest + intervalMs - 1,
+          );
+          if (!this.transitionCurrent(runtime, transition)) return;
+          for (let open = verifyFrom; open <= latest; open += intervalMs) {
+            const localBar = local.get(open);
+            const restBar = verification.get(open);
+            if (!localBar || (localBar.synthetic ? Boolean(restBar)
+              : !restBar || !this.sameCandle(localBar.candle, restBar))) {
+              throw new Error(`Authoritative candle verification failed at ${runtime.symbol} ${interval} ${open}`);
+            }
           }
         }
 
@@ -696,18 +840,54 @@ export class CandleService {
         if (runtime.lastClosedTime !== null && trade.tradeTime <= runtime.lastClosedTime) continue;
         const updates = runtime.aggregator.apply(trade);
         runtime.lastTrade = { ...trade };
-        for (const update of updates) runtime.forming.set(update.interval, copyCandle(update.candle));
+        for (const update of updates) {
+          runtime.forming.set(update.interval, copyCandle(update.candle));
+          if (initial) {
+            const markers = runtime.unverifiedInitial.get(update.interval) ?? new Set<number>();
+            markers.add(openTime(update.candle));
+            runtime.unverifiedInitial.set(update.interval, markers);
+          }
+        }
       }
 
+      let verificationFrom: number | null = null;
+      for (const interval of INTERVALS) {
+        const latest = latestClosedOpen(now, interval);
+        for (const open of runtime.unverifiedInitial.get(interval) ?? []) {
+          if (open <= latest) verificationFrom = Math.min(verificationFrom ?? open, open);
+        }
+      }
       runtime.lastReconciledTime = now;
+      if (verificationFrom !== null) {
+        runtime.state = "RECOVERING";
+        runtime.errorReason = "Initial forming candle requires exact closed-bar REST parity";
+      }
       await this.repository.saveCursorAndBars(
-        runtime.source, runtime.symbol, this.cursor(runtime, "LIVE_STREAMING", null), savedBars,
+        runtime.source,
+        runtime.symbol,
+        this.cursor(runtime, verificationFrom === null ? "LIVE_STREAMING" : "RECOVERING",
+          verificationFrom === null ? null : runtime.errorReason),
+        savedBars,
       );
       if (!this.transitionCurrent(runtime, transition)) return;
       this.assertActive(runtime);
+      for (const interval of INTERVALS) {
+        const markers = runtime.unverifiedInitial.get(interval);
+        if (!markers) continue;
+        const latest = latestClosedOpen(now, interval);
+        for (const open of markers) if (open <= latest) markers.delete(open);
+        if (markers.size === 0) runtime.unverifiedInitial.delete(interval);
+      }
       runtime.buffered.splice(0, buffered.length);
       prefixCommitted = true;
       if (runtime.lastClosedTime !== null) runtime.aggregator.prune(runtime.lastClosedTime);
+      if (verificationFrom !== null) {
+        runtime.retryNotBefore = 0;
+        runtime.recoveryCount += 1;
+        const nextTransition = ++runtime.transition;
+        await this.restore(runtime, verificationFrom, false, nextTransition);
+        return;
+      }
       if (runtime.buffered.length > 0) {
         runtime.state = "RECOVERING";
         runtime.errorReason = "New trades arrived during recovery; replay continues";

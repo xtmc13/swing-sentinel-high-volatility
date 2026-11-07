@@ -154,6 +154,20 @@ export interface LiveAccountValuation {
   unrealizedPnl: DecimalString;
 }
 
+interface QueuedRiskEvent {
+  position: LivePosition;
+  eventTime: number;
+  sourceGeneration: number;
+  management: ReturnType<typeof managePositionPrice>;
+  close: boolean;
+}
+
+interface RiskWorker {
+  pending: QueuedRiskEvent | null;
+  running: boolean;
+  waiters: { resolve: () => void; reject: (error: unknown) => void }[];
+}
+
 function signedDecimal(value: unknown, label: string): DecimalString {
   if (typeof value !== "string" || value.length === 0) throw new Error(`${label} 缺失或无效`);
   return decimal(value);
@@ -202,6 +216,55 @@ export function readLiveAccountValuation(
   return { equity, cash, availableBalance, usedMargin, unrealizedPnl };
 }
 
+export function livePositionView(position: LivePosition, now: number, signedValuation: boolean): PositionView {
+  const quantity = Number(position.quantity);
+  const entryPrice = Number(position.entryPrice);
+  const markPrice = signedValuation ? Number(position.markPrice) : 0;
+  const direction = position.side === "LONG" ? 1 : -1;
+  const unrealizedPnl = signedValuation ? direction * quantity * (markPrice - entryPrice) : 0;
+  const margin = Number(position.isolatedWallet);
+  const initialStop = position.initialStopPrice == null ? Number.NaN : Number(position.initialStopPrice);
+  const initialRisk = Math.abs(Number(position.initialQuantity) * (entryPrice - initialStop));
+  const targetPrice = entryPrice + direction * Math.abs(entryPrice - initialStop) * 2.2;
+  const valuationValid = signedValuation && Number.isFinite(unrealizedPnl) && Number.isFinite(margin);
+  return {
+    id: position.id,
+    signalId: position.signalId,
+    strategyType: position.strategyType,
+    breakoutPrice: position.breakoutPrice === null || position.breakoutPrice === undefined
+      ? undefined : Number(position.breakoutPrice),
+    exitPending: position.exitPending ?? false,
+    symbol: position.symbol,
+    side: position.side,
+    positionSide: position.positionSide,
+    marginType: position.marginType,
+    entrySemantics: position.entrySemantics,
+    effectiveLeverage: position.effectiveLeverage ?? null,
+    maintenanceBracket: position.maintenanceBracket,
+    maintMarginRatio: position.maintMarginRatio,
+    cumMaintenance: position.cumMaintenance,
+    accountModeFingerprint: position.accountModeFingerprint,
+    compatibilityFrozen: position.compatibilityFrozen,
+    qty: quantity,
+    initialQty: Number(position.initialQuantity),
+    entryPrice,
+    markPrice,
+    stopPrice: Number(position.stopPrice),
+    targetPrice,
+    liquidationPrice: Number(position.liquidationPrice),
+    liquidationPriceSource: position.liquidationPriceSource,
+    leverage: position.effectiveLeverage ?? Number(position.leverage),
+    margin,
+    unrealizedPnl,
+    unrealizedPct: valuationValid && margin > 0 ? unrealizedPnl / margin * 100 : 0,
+    realizedPnl: 0,
+    openedAt: new Date(position.openedAt).toISOString(),
+    holdingMinutes: Math.max(0, (now - position.openedAt) / 60_000),
+    rMultiple: valuationValid && initialRisk > 0 ? unrealizedPnl / initialRisk : 0,
+    valuationValid,
+  };
+}
+
 function unavailableAccount(): AccountSnapshot {
   return {
     equity: 0,
@@ -227,9 +290,11 @@ export class MainnetLiveExecutionAdapter implements ExecutionAdapter {
   private readonly entryMetadata = new Map<string,
     Pick<LivePositionSeed, "signalId" | "strategyType" | "breakoutPrice">>();
   private readonly confirmedPositions = new Map<string, LivePosition>();
+  private readonly confirmedPositionVersions = new Map<string, number>();
   private readonly maxFavorableR = new Map<string, number>();
-  private readonly riskTails = new Map<string, Promise<void>>();
+  private readonly riskWorkers = new Map<string, RiskWorker>();
   private readonly riskEventTimes = new Map<string, number>();
+  private riskSettingsCache: { loadedAt: number; value: TradingSettings } | null = null;
   private latestRiskSourceGeneration = 0;
   private confirmedPositionsLoaded: Promise<void> | null = null;
   private readonly dependencies: MainnetLiveExecutionDependencies;
@@ -379,6 +444,7 @@ export class MainnetLiveExecutionAdapter implements ExecutionAdapter {
 
   private rememberConfirmedPosition(position: LivePosition | null): void {
     if (!position) return;
+    this.confirmedPositionVersions.set(position.id, (this.confirmedPositionVersions.get(position.id) ?? 0) + 1);
     if (position.status === "OPEN") this.confirmedPositions.set(position.id, position);
     else {
       this.confirmedPositions.delete(position.id);
@@ -388,9 +454,13 @@ export class MainnetLiveExecutionAdapter implements ExecutionAdapter {
 
   private async loadConfirmedPositions(): Promise<void> {
     if (!this.confirmedPositionsLoaded) {
+      const startingVersions = new Map(this.confirmedPositionVersions);
       this.confirmedPositionsLoaded = (async () => {
         const positions = await this.dependencies.store.listOpenPositions();
-        for (const position of positions) this.confirmedPositions.set(position.id, position);
+        for (const position of positions) {
+          if ((this.confirmedPositionVersions.get(position.id) ?? 0) !== (startingVersions.get(position.id) ?? 0)) continue;
+          this.confirmedPositions.set(position.id, position);
+        }
       })();
     }
     try {
@@ -408,17 +478,60 @@ export class MainnetLiveExecutionAdapter implements ExecutionAdapter {
       .map((position) => this.positionView(position, true));
   }
 
-  private async serializeRisk<T>(key: string, operation: () => Promise<T>): Promise<T> {
-    const previous = this.riskTails.get(key) ?? Promise.resolve();
-    let release!: () => void;
-    const tail = new Promise<void>((resolve) => { release = resolve; });
-    this.riskTails.set(key, tail);
-    await previous;
-    try {
-      return await operation();
-    } finally {
-      release();
-      if (this.riskTails.get(key) === tail) this.riskTails.delete(key);
+  private async riskSettings(): Promise<TradingSettings> {
+    if (!this.dependencies.getSettings) throw new Error("LIVE 实时持仓管理缺少交易设置");
+    if (this.riskSettingsCache && this.now() - this.riskSettingsCache.loadedAt < 250) {
+      return this.riskSettingsCache.value;
+    }
+    const value = await this.dependencies.getSettings();
+    this.riskSettingsCache = { loadedAt: this.now(), value };
+    return value;
+  }
+
+  private queueRisk(key: string, event: QueuedRiskEvent): Promise<void> {
+    let worker = this.riskWorkers.get(key);
+    if (!worker) {
+      worker = { pending: null, running: false, waiters: [] };
+      this.riskWorkers.set(key, worker);
+    }
+    if (!worker.pending || (!worker.pending.close && !event.close)) worker.pending = event;
+    else if (event.close && !worker.pending.close) worker.pending = event;
+    const completion = new Promise<void>((resolve, reject) => worker!.waiters.push({ resolve, reject }));
+    if (!worker.running) {
+      worker.running = true;
+      void this.runRiskWorker(key, worker);
+    }
+    return completion;
+  }
+
+  private async runRiskWorker(key: string, worker: RiskWorker): Promise<void> {
+    let failure: unknown = null;
+    while (worker.pending) {
+      const event = worker.pending;
+      worker.pending = null;
+      try {
+        if (event.sourceGeneration !== this.latestRiskSourceGeneration) continue;
+        const current = this.confirmedPositions.get(event.position.id);
+        if (!current || current.status !== "OPEN" || current.exitPending) continue;
+        if (event.close && event.management.reason) {
+          await this.close(event.position.id, event.management.reason);
+          continue;
+        }
+        if (compareDecimals(String(event.management.stopPrice), current.stopPrice) === 0) continue;
+        await this.tightenStopAtPrice(
+          event.position.id, event.management.stopPrice, "实时移动止损", event.position.markPrice,
+        );
+        this.rememberConfirmedPosition(await this.dependencies.store.getPosition(event.position.id));
+      } catch (error) {
+        failure ??= error;
+      }
+    }
+    worker.running = false;
+    if (this.riskWorkers.get(key) === worker) this.riskWorkers.delete(key);
+    const waiters = worker.waiters.splice(0);
+    for (const waiter of waiters) {
+      if (failure === null) waiter.resolve();
+      else waiter.reject(failure);
     }
   }
 
@@ -486,50 +599,46 @@ export class MainnetLiveExecutionAdapter implements ExecutionAdapter {
       || eventTime > this.now() || !Number.isSafeInteger(sourceGeneration) || sourceGeneration < 0
       || sourceGeneration < this.latestRiskSourceGeneration) return;
     this.latestRiskSourceGeneration = sourceGeneration;
-    const settings = await this.dependencies.getSettings?.();
-    if (!settings) throw new Error("LIVE 实时持仓管理缺少交易设置");
+    const settings = await this.riskSettings();
     await this.loadConfirmedPositions();
+    const completions: Promise<void>[] = [];
     const positions = [...this.confirmedPositions.values()]
-      .filter((position) => position.symbol === symbol && position.status === "OPEN");
+      .filter((position) => position.symbol === symbol && position.status === "OPEN" && !position.exitPending);
     for (const candidate of positions) {
-      await this.serializeRisk(`${candidate.symbol}:${candidate.positionSide}`, async () => {
-        if (sourceGeneration !== this.latestRiskSourceGeneration
-          || (this.riskEventTimes.get(candidate.id) ?? -1) > eventTime) return;
-        this.riskEventTimes.set(candidate.id, eventTime);
-        const current = this.confirmedPositions.get(candidate.id);
-        if (!current || current.status !== "OPEN" || current.exitPending) return;
-        const position = { ...current, markPrice: decimal(String(price)) };
-        this.confirmedPositions.set(position.id, position);
-        if (position.initialStopPrice == null) return;
-        const direction = position.side === "LONG" ? 1 : -1;
-        const entryPrice = Number(position.entryPrice);
-        const initialRisk = Math.abs(entryPrice - Number(position.initialStopPrice));
-        if (!(initialRisk > 0)) return;
-        const management = managePositionPrice({
-          side: position.side,
-          entryPrice,
-          stopPrice: Number(position.stopPrice),
-          targetPrice: entryPrice + direction * initialRisk * 2.2,
-          liquidationPrice: Number(position.liquidationPrice),
-          price,
-          initialRisk,
-          maxFavorableR: this.maxFavorableR.get(position.id) ?? 0,
-          mode: "NORMAL",
-          dailyLossLocked: false,
-          timedOut: this.now() - position.openedAt >= 72 * 60 * 60_000,
-          takerFeeBps: settings.takerFeeBps,
-          slippageBps: settings.slippageBps,
-        });
-        this.maxFavorableR.set(position.id, management.maxFavorableR);
-        if (management.action === "CLOSE" && management.reason) {
-          await this.close(position.id, management.reason);
-          return;
-        }
-        if (compareDecimals(String(management.stopPrice), position.stopPrice) === 0) return;
-        await this.tightenStopAtPrice(position.id, management.stopPrice, "实时移动止损", position.markPrice);
-        this.rememberConfirmedPosition(await this.dependencies.store.getPosition(position.id));
+      if ((this.riskEventTimes.get(candidate.id) ?? -1) > eventTime) continue;
+      this.riskEventTimes.set(candidate.id, eventTime);
+      const position = { ...candidate, markPrice: decimal(String(price)) };
+      this.confirmedPositions.set(position.id, position);
+      if (position.initialStopPrice == null) continue;
+      const direction = position.side === "LONG" ? 1 : -1;
+      const entryPrice = Number(position.entryPrice);
+      const initialRisk = Math.abs(entryPrice - Number(position.initialStopPrice));
+      if (!(initialRisk > 0)) continue;
+      const management = managePositionPrice({
+        side: position.side,
+        entryPrice,
+        stopPrice: Number(position.stopPrice),
+        targetPrice: entryPrice + direction * initialRisk * 2.2,
+        liquidationPrice: Number(position.liquidationPrice),
+        price,
+        initialRisk,
+        maxFavorableR: this.maxFavorableR.get(position.id) ?? 0,
+        mode: "NORMAL",
+        dailyLossLocked: false,
+        timedOut: this.now() - position.openedAt >= 72 * 60 * 60_000,
+        takerFeeBps: settings.takerFeeBps,
+        slippageBps: settings.slippageBps,
       });
+      this.maxFavorableR.set(position.id, management.maxFavorableR);
+      completions.push(this.queueRisk(`${candidate.symbol}:${candidate.positionSide}`, {
+        position,
+        eventTime,
+        sourceGeneration,
+        management,
+        close: management.action === "CLOSE" && management.reason !== null,
+      }));
     }
+    await Promise.all(completions);
   }
 
   async manage(): Promise<void> {
@@ -814,52 +923,7 @@ export class MainnetLiveExecutionAdapter implements ExecutionAdapter {
   }
 
   private positionView(position: LivePosition, signedValuation: boolean): PositionView {
-    const quantity = Number(position.quantity);
-    const entryPrice = Number(position.entryPrice);
-    const markPrice = signedValuation ? Number(position.markPrice) : 0;
-    const direction = position.side === "LONG" ? 1 : -1;
-    const unrealizedPnl = signedValuation ? direction * quantity * (markPrice - entryPrice) : 0;
-    const margin = Number(position.isolatedWallet);
-    const initialStop = position.initialStopPrice == null ? Number.NaN : Number(position.initialStopPrice);
-    const initialRisk = Math.abs(Number(position.initialQuantity) * (entryPrice - initialStop));
-    const targetPrice = entryPrice + direction * Math.abs(entryPrice - initialStop) * 2.2;
-    const valuationValid = signedValuation && Number.isFinite(unrealizedPnl) && Number.isFinite(margin);
-    return {
-      id: position.id,
-      signalId: position.signalId,
-      strategyType: position.strategyType,
-      breakoutPrice: position.breakoutPrice === null || position.breakoutPrice === undefined
-        ? undefined : Number(position.breakoutPrice),
-      exitPending: position.exitPending ?? false,
-      symbol: position.symbol,
-      side: position.side,
-      positionSide: position.positionSide,
-      marginType: position.marginType,
-      entrySemantics: position.entrySemantics,
-      effectiveLeverage: position.effectiveLeverage ?? null,
-      maintenanceBracket: position.maintenanceBracket,
-      maintMarginRatio: position.maintMarginRatio,
-      cumMaintenance: position.cumMaintenance,
-      accountModeFingerprint: position.accountModeFingerprint,
-      compatibilityFrozen: position.compatibilityFrozen,
-      qty: quantity,
-      initialQty: Number(position.initialQuantity),
-      entryPrice,
-      markPrice,
-      stopPrice: Number(position.stopPrice),
-      targetPrice,
-      liquidationPrice: Number(position.liquidationPrice),
-      liquidationPriceSource: position.liquidationPriceSource,
-      leverage: position.effectiveLeverage ?? Number(position.leverage),
-      margin,
-      unrealizedPnl,
-      unrealizedPct: valuationValid && margin > 0 ? unrealizedPnl / margin * 100 : 0,
-      realizedPnl: 0,
-      openedAt: new Date(position.openedAt).toISOString(),
-      holdingMinutes: Math.max(0, (this.now() - position.openedAt) / 60_000),
-      rMultiple: valuationValid && initialRisk > 0 ? unrealizedPnl / initialRisk : 0,
-      valuationValid,
-    };
+    return livePositionView(position, this.now(), signedValuation);
   }
 }
 

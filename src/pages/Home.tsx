@@ -13,7 +13,7 @@ export default function Home() {
   const [interval, setInterval] = useState<"5m" | "15m" | "1h" | "4h">("15m");
   const scan = trpc.trading.scan.useMutation({
     onSuccess: async (result) => {
-      toast.success(`扫描完成：${result.filter((item) => item.status === "READY").length} 个可执行机会`);
+      toast.success(`本地诊断完成：${result.filter((item) => item.status === "READY").length} 个就绪机会；未触发下单`);
       refresh();
     },
     onError: (error) => toast.error(error.message),
@@ -43,9 +43,15 @@ export default function Home() {
         </div>
         <button className="btn-primary" disabled={scan.isPending} onClick={() => scan.mutate()}>
           {scan.isPending ? <RefreshCw size={14} className="animate-spin" /> : <Radar size={15} />}
-          {scan.isPending ? "正在扫描" : "立即扫描"}
+          {scan.isPending ? "正在诊断" : "本地诊断扫描"}
         </button>
       </div>
+
+      {scan.error && (
+        <div className="mb-3 border border-[#55461e] bg-[#17150e] px-4 py-3 text-[11px] leading-5 text-[#fbbf24]" role="alert">
+          本地诊断未执行：{scan.error.message}
+        </div>
+      )}
 
       {data.source === "TESTNET" && (
         <div className="mb-3 flex items-start gap-3 border border-[#55461e] bg-[#17150e] px-4 py-3 text-[11px] leading-5 text-[#fbbf24]">
@@ -95,7 +101,7 @@ export default function Home() {
                   ))}
                 </tbody>
               </table>
-              {!data.opportunities.length && <div className="m-4 border border-dashed border-[#263650] p-8 text-center"><Radar className="mx-auto mb-3 text-[#4f607b]" size={24} /><div className="text-[12px] text-[#c5d0df]">尚未形成机会队列</div><div className="reading mt-2 text-[11px] text-[#8290aa]">点击“立即扫描”，系统会分析当前高流动性合约；无交易也是有效结果。</div></div>}
+              {!data.opportunities.length && <div className="m-4 border border-dashed border-[#263650] p-8 text-center"><Radar className="mx-auto mb-3 text-[#4f607b]" size={24} /><div className="text-[12px] text-[#c5d0df]">尚未形成机会队列</div><div className="reading mt-2 text-[11px] text-[#8290aa]">点击“本地诊断扫描”，系统只分析本地实时数据，不触发下单；无交易也是有效结果。</div></div>}
             </div>
           </section>
         </div>
@@ -135,8 +141,9 @@ export default function Home() {
                   ["连接", `${data.monitor.openConnections}/${data.monitor.connections}`],
                   ["平均／最大延迟", `${formatNumber(data.monitor.averageLatencyMs ?? Number.NaN, 0)} / ${formatNumber(data.monitor.maxLatencyMs ?? Number.NaN, 0)} ms`],
                   ["重连", `${data.monitor.reconnects} 次`],
-                  ["丢包", formatMissedMessages(data.monitor.missedMessages)],
+                  ["丢包", data.monitor.missedMessages === null ? "未检测" : formatMissedMessages(data.monitor.missedMessages)],
                   ["限流", `${data.monitor.rateLimits} 次`],
+                  ["418/429 cooldown", data.restCooldown ? `${data.restCooldown.reason} · ${formatTime(new Date(data.restCooldown.blockedUntil))} UTC` : "0"],
                   ["降级合约", `${data.monitor.degradedSymbols} 个`],
                   ["消息", `${data.monitor.messages} 条`],
                   ["畸形消息", `${data.monitor.malformedMessages} 条`],

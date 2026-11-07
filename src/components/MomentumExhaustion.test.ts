@@ -33,7 +33,7 @@ describe("机会扫描动能衰竭展示", () => {
     expect(html).toContain("价格创新高但RSI未确认");
   });
 
-  it("兼容旧扫描结果并提示重新扫描", async () => {
+  it("兼容旧扫描结果并提示本地诊断扫描", async () => {
     const display = await loadDisplay();
     expect(display).not.toBeNull();
     if (!display) return;
@@ -44,7 +44,8 @@ describe("机会扫描动能衰竭展示", () => {
     }));
 
     expect(html).toContain("暂无动能衰竭数据");
-    expect(html).toContain("立即扫描");
+    expect(html).toContain("本地诊断扫描");
+    expect(html).toContain("不触发下单");
     expect(html).not.toContain("undefined");
   });
 });

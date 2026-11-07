@@ -18,7 +18,7 @@ export function OpportunityMomentumExhaustion({ momentumExhaustion, reasons }: {
     return (
       <div className="min-w-[180px] space-y-1 text-[9px] text-[#8290aa]">
         <div>暂无动能衰竭数据</div>
-        <div className="reading">旧扫描结果仍可使用；点击“立即扫描”更新。</div>
+        <div className="reading">旧诊断结果仍可使用；运行“本地诊断扫描”更新，不触发下单。</div>
         <div className="reading leading-4 text-[#91a0b8]">{reasons.join(" · ")}</div>
       </div>
     );

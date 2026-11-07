@@ -16,6 +16,6 @@ export default defineConfig({
   test: {
     environment: "node",
     fileParallelism: !process.env.TEST_DATABASE_URL,
-    include: ["api/**/*.test.ts", "api/**/*.spec.ts", "src/**/*.test.ts", "src/**/*.spec.ts"],
+    include: ["api/**/*.test.ts", "api/**/*.spec.ts", "src/**/*.test.ts", "src/**/*.test.tsx", "src/**/*.spec.ts"],
   },
 });

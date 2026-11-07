@@ -5,6 +5,9 @@ import { createRouter, publicQuery } from "./middleware";
 import { adminQuery } from "./admin";
 import { engine, ManualScanNotReadyError } from "./services/engine";
 import { binance } from "./services/binance";
+import { candleService } from "./services/candleProvider";
+import { CandleNotReadyError } from "./services/candleService";
+import { binanceRequestBudget } from "./services/binanceRequestBudget";
 import {
   getSettings, getAccount, saveSettings, getRecentTrades,
   getRecentOrders, getRecentEvents, getEquityHistory,
@@ -63,9 +66,10 @@ async function dashboard(): Promise<DashboardData> {
   if (!engine.markets.length) {
     try { await engine.refreshMarkets(); } catch { /* the dashboard remains available in degraded mode */ }
   }
-  const [tradeRows, orderRows, eventRows, equityRows, execution, initialAccount] = await Promise.all([
+  const [tradeRows, orderRows, eventRows, equityRows, execution, initialAccount, restCooldown] = await Promise.all([
     getRecentTrades(), getRecentOrders(),
     getRecentEvents(), getEquityHistory(), executionCoordinator.dashboard(), getAccount(),
+    binanceRequestBudget.getCooldown(binance.dataSource),
   ]);
   const { account, positions, settings } = execution;
   const observability = engine.getDashboardObservability();
@@ -104,6 +108,8 @@ async function dashboard(): Promise<DashboardData> {
     equityCurve: equityRows.map((row) => ({ time: row.createdAt.toISOString(), equity: row.equity })),
     volatilityStates: observability.states,
     marketQuality: observability.quality,
+    candleHealth: candleService.getHealth(),
+    restCooldown,
     portfolioRisk: {
       totalRisk: currentPortfolioRisk.totalRisk,
       totalRiskPct: currentPortfolioRisk.totalRiskPct,
@@ -203,7 +209,20 @@ export const tradingRouter = createRouter({
   candles: publicQuery.input(z.object({
     symbol: z.string().regex(/^[A-Z0-9]{5,20}$/),
     interval: z.enum(["5m", "15m", "1h", "4h"]),
-  })).query(({ input }) => binance.getCandles(input.symbol, input.interval, 300)),
+  })).query(async ({ input }) => {
+    try {
+      const [closed, forming] = await Promise.all([
+        candleService.getCandles(input.symbol, input.interval, 300),
+        Promise.resolve().then(() => candleService.getFormingCandle(input.symbol, input.interval)),
+      ]);
+      return { closed, forming, health: candleService.getHealth(input.symbol) };
+    } catch (error) {
+      if (error instanceof CandleNotReadyError) {
+        return { closed: [], forming: null, health: candleService.getHealth(input.symbol) };
+      }
+      throw error;
+    }
+  }),
   scan: adminQuery.mutation(async () => {
     try {
       return await engine.scan(true);

@@ -173,6 +173,33 @@ export interface CandleUpdate {
   synthetic: boolean;
 }
 
+export type CandleRecoveryState = "BOOTSTRAPPING" | "LIVE_STREAMING" | "RECOVERING" | "STOPPED";
+
+export interface CandleHealth {
+  symbol: string;
+  source: DataSource;
+  sourceGeneration: number;
+  state: CandleRecoveryState;
+  errorReason: string | null;
+  lastAggregateTradeId: number | null;
+  lastTradeTime: number | null;
+  lastClosedTime: number | null;
+  lastReconciledTime: number | null;
+  recoveryCount: number;
+  bufferedTrades: number;
+}
+
+export interface CandleChartData {
+  closed: Candle[];
+  forming: Candle | null;
+  health: CandleHealth;
+}
+
+export interface RestCooldown {
+  blockedUntil: number;
+  reason: string;
+}
+
 export interface AggregateTradeInput {
   source: DataSource;
   sourceGeneration: number;
@@ -428,6 +455,8 @@ export interface DashboardData {
   equityCurve: { time: string; equity: number }[];
   volatilityStates: VolatilityState[];
   marketQuality: Record<string, MarketQuality>;
+  candleHealth: CandleHealth[];
+  restCooldown: RestCooldown | null;
   portfolioRisk: PortfolioRiskSnapshot;
   monitor: WebSocketHealthMetrics;
   execution: ExecutionStatus;

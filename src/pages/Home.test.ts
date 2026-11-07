@@ -7,12 +7,15 @@ const view = vi.hoisted(() => ({
   executionMode: "PAPER" as "PAPER" | "LIVE_MAINNET",
   valuationValid: true,
   dailyLocked: false,
+  scanError: null as { message: string } | null,
+  restCooldown: null as { blockedUntil: number; reason: string } | null,
 }));
 
 vi.mock("@/components/terminal-context", () => ({
   useTerminal: () => ({
     data: {
       source: "MAINNET",
+      restCooldown: view.restCooldown,
       lastScanAt: null,
       settings: { ...DEFAULT_SETTINGS, executionMode: view.executionMode },
       account: {
@@ -56,7 +59,7 @@ vi.mock("@/components/MarketChart", () => ({ default: () => null }));
 vi.mock("@/providers/trpc", () => ({
   trpc: {
     trading: {
-      scan: { useMutation: () => ({ mutate: vi.fn(), isPending: false }) },
+      scan: { useMutation: () => ({ mutate: vi.fn(), isPending: false, error: view.scanError }) },
       closePosition: { useMutation: () => ({ mutate: vi.fn(), isPending: false }) },
     },
   },
@@ -69,6 +72,8 @@ describe("Home 主账户指标", () => {
     view.executionMode = "PAPER";
     view.valuationValid = true;
     view.dailyLocked = false;
+    view.scanError = null;
+    view.restCooldown = null;
   });
 
   it.each(["PAPER", "LIVE_MAINNET"] as const)("%s 使用统一的账户权益标签", (executionMode) => {
@@ -99,5 +104,27 @@ describe("Home 主账户指标", () => {
     expect(html).not.toContain("NaN");
     expect(html).not.toContain("N/A");
     expect(html).not.toContain("—");
+  });
+
+  it("手动诊断扫描直接展示本地未就绪的真实原因", () => {
+    view.scanError = { message: "本地K线未就绪（RECOVERING）：BTCUSDT 正在验证 REST 接缝" };
+
+    const html = renderToStaticMarkup(createElement(Home));
+
+    expect(html).toContain("本地诊断扫描");
+    expect(html).toContain("role=\"alert\"");
+    expect(html).toContain("BTCUSDT 正在验证 REST 接缝");
+  });
+
+  it("展示真实 418/429 cooldown；无检测能力时不伪造丢包数", () => {
+    view.restCooldown = { blockedUntil: Date.UTC(2026, 0, 2, 0, 2), reason: "HTTP 429" };
+
+    const html = renderToStaticMarkup(createElement(Home));
+
+    expect(html).toContain("418/429 cooldown");
+    expect(html).toContain("HTTP 429");
+    expect(html).toContain("00:02:00");
+    expect(html).toContain("未检测");
+    expect(html).not.toContain("丢包</dt><dd class=\"mt-1\">0 条");
   });
 });

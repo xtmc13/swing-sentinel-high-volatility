@@ -5,7 +5,7 @@ import {
 } from "lightweight-charts";
 import { trpc } from "@/providers/trpc";
 import type { Market } from "@contracts/trading";
-import { formatCompact, formatPercent, formatPrice } from "@/lib/format";
+import { formatCompact, formatPercent, formatPrice, formatTime } from "@/lib/format";
 
 function ema(values: number[], period: number) {
   if (!values.length) return [];
@@ -29,7 +29,7 @@ export default function MarketChart({ symbol, market, interval, onIntervalChange
   const ema20Series = useRef<ISeriesApi<"Line"> | null>(null);
   const ema50Series = useRef<ISeriesApi<"Line"> | null>(null);
   const volumeSeries = useRef<ISeriesApi<"Histogram"> | null>(null);
-  const candles = trpc.trading.candles.useQuery({ symbol, interval }, { enabled: Boolean(symbol), refetchInterval: 15_000 });
+  const candles = trpc.trading.candles.useQuery({ symbol, interval }, { enabled: Boolean(symbol), refetchInterval: 2_000 });
 
   useEffect(() => {
     if (!container.current) return;
@@ -71,8 +71,14 @@ export default function MarketChart({ symbol, market, interval, onIntervalChange
     return () => { observer.disconnect(); instance.remove(); chart.current = null; };
   }, []);
 
+  const health = candles.data?.health;
+  const lastClosed = candles.data?.closed.at(-1);
+  const forming = candles.data?.forming ?? null;
+
   const seriesData = useMemo(() => {
-    const rows = candles.data ?? [];
+    const rows = candles.data
+      ? [...candles.data.closed, ...(candles.data.forming ? [candles.data.forming] : [])]
+      : [];
     const closes = rows.map((row) => row.close);
     const ema20 = ema(closes, 20);
     const ema50 = ema(closes, 50);
@@ -103,9 +109,9 @@ export default function MarketChart({ symbol, market, interval, onIntervalChange
           <span className={`text-[15px] ${market && market.change24h >= 0 ? "data-positive" : "data-negative"}`}>{formatPrice(market?.price ?? 0)}</span>
           <span className={`text-[11px] ${market && market.change24h >= 0 ? "data-positive" : "data-negative"}`}>{formatPercent(market?.change24h ?? 0)}</span>
         </div>
-        <div className="flex border border-[#263650]">
+        <div className="flex border border-[#263650]" role="group" aria-label="K线周期">
           {(["5m", "15m", "1h", "4h"] as const).map((item) => (
-            <button key={item} onClick={() => onIntervalChange(item)} className={`min-h-9 min-w-11 px-2 text-[11px] transition-colors duration-150 ${interval === item ? "bg-[#162337] text-[#22d3ee]" : "text-[#8290aa] hover:text-[#e7edf7]"}`}>{item}</button>
+            <button type="button" key={item} aria-pressed={interval === item} onClick={() => onIntervalChange(item)} className={`min-h-9 min-w-11 px-2 text-[11px] transition-colors duration-150 ${interval === item ? "bg-[#162337] text-[#22d3ee]" : "text-[#8290aa] hover:text-[#e7edf7]"}`}>{item}</button>
           ))}
         </div>
       </div>
@@ -116,6 +122,20 @@ export default function MarketChart({ symbol, market, interval, onIntervalChange
         <span>24H 成交额 <b className="font-normal text-[#c5d0df]">{formatCompact(market?.quoteVolume ?? 0)}</b></span>
         <span className="ml-auto"><i className="mr-1 inline-block h-[2px] w-3 bg-[#22d3ee] align-middle" />EMA20 <i className="ml-3 mr-1 inline-block h-[2px] w-3 bg-[#fbbf24] align-middle" />EMA50</span>
       </div>
+      <div className="flex flex-wrap gap-x-5 gap-y-2 border-b border-[#141f33] px-4 py-2 text-[9px] text-[#8290aa]" aria-live="polite">
+        <span>本地K线 <b className={`font-normal ${health?.state === "LIVE_STREAMING" ? "data-live" : "data-warning"}`}>{health?.state ?? "STOPPED"}</b></span>
+        <span>当前周期 <b className="font-normal text-[#c5d0df]">{interval} · {forming ? "FORMING · 未收盘" : health?.state === "LIVE_STREAMING" ? "等待 forming 成交" : "未就绪"}</b></span>
+        <span>最近收盘 <b className="font-normal text-[#c5d0df]">{formatPrice(lastClosed?.close ?? 0)} · {lastClosed ? `${formatTime(new Date(lastClosed.closeTime))} UTC` : "0"}</b></span>
+        <span>最后成交 <b className="font-normal text-[#c5d0df]">{health?.lastTradeTime ? `${formatTime(new Date(health.lastTradeTime))} UTC` : "0"}</b></span>
+        <span>REST 对账 <b className="font-normal text-[#c5d0df]">{health?.lastReconciledTime ? `${formatTime(new Date(health.lastReconciledTime))} UTC` : "0"}</b></span>
+        <span>{`恢复 ${health?.recoveryCount ?? 0} 次`}</span>
+        <span>{`缓冲 ${health?.bufferedTrades ?? 0} 条`}</span>
+      </div>
+      {health && health.state !== "LIVE_STREAMING" && (
+        <div className="border-b border-[#55461e] bg-[#17150e] px-4 py-2 text-[10px] leading-5 text-[#fbbf24]" role="status">
+          {`本地K线未就绪（${health.state}）`}{health.errorReason ? `：${health.errorReason}` : ""}
+        </div>
+      )}
       <div className="relative h-[360px] sm:h-[420px]">
         <div ref={container} className="absolute inset-0" />
         {candles.isLoading && <div className="absolute inset-0 flex items-center justify-center bg-[#0c1220]/80 text-[11px] tracking-[0.12em] text-[#8290aa]">LOADING MARKET CANDLES…</div>}

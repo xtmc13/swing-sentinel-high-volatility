@@ -198,6 +198,7 @@ class FakeCandleService {
       sourceGeneration: runtime?.sourceGeneration ?? 0,
       state: runtime?.state ?? "STOPPED",
       errorReason: null,
+      consumerError: null,
       lastAggregateTradeId: runtime?.lastTrade?.aggregateTradeId ?? null,
       lastTradeTime: runtime?.lastTrade?.tradeTime ?? null,
       lastClosedTime: null,
@@ -869,5 +870,54 @@ describe("WebSocket 快速风险监测", () => {
     candles.completeNextReconnect();
     await new Promise(resolve => setImmediate(resolve));
     expect(candles.getHealth("BTCUSDT").state).toBe("LIVE_STREAMING");
+  });
+
+  it("keeps degraded recovery single-flight across overlapping timer ticks", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const fetchMock = vi.fn(async (input: string | URL | Request) => {
+      await gate;
+      return freshRestFetch(input);
+    });
+    const { monitor } = setup({ fetch: fetchMock as typeof fetch });
+
+    const first = monitor.recoverDegraded(["BTCUSDT"]);
+    const second = monitor.recoverDegraded(["BTCUSDT"]);
+    await vi.waitFor(() => expect(fetchMock.mock.calls.length).toBeGreaterThanOrEqual(2));
+    await new Promise(resolve => setImmediate(resolve));
+    const callsWhilePending = fetchMock.mock.calls.length;
+    release();
+    await Promise.all([first, second]);
+
+    expect(callsWhilePending).toBe(2);
+  });
+
+  it("skips snapshot REST when fresh WS book and mark are degraded only by candle recovery", async () => {
+    const fetchFake = vi.fn(freshRestFetch) as typeof fetch;
+    const { monitor, sockets, candles } = setup({ fetch: fetchFake });
+    openAndFeed(sockets, ["BTCUSDT"]);
+    await candles.handleReconnect("BTCUSDT");
+
+    expect(monitor.getSymbolMetrics("BTCUSDT")).toMatchObject({
+      recoveryState: "RECOVERING",
+      degraded: true,
+    });
+    await monitor.recoverDegraded();
+
+    expect(fetchFake).not.toHaveBeenCalled();
+    expect(monitor.getSymbolMetrics("BTCUSDT")?.recoveryState).toBe("RECOVERING");
+  });
+
+  it("does not start another snapshot wave during an exchange cooldown", async () => {
+    const limitedFetch = (async () => response({ code: -1003, msg: "too many requests" }, 429)) as typeof fetch;
+    const { monitor, client } = setup({ symbols: ["BTCUSDT", "ETHUSDT"], fetch: limitedFetch });
+    const snapshots = vi.spyOn(client, "getMarketSnapshot");
+
+    await monitor.recoverDegraded();
+    const attempts = snapshots.mock.calls.length;
+    await monitor.recoverDegraded();
+
+    expect(snapshots).toHaveBeenCalledTimes(attempts);
+    expect(monitor.getMetrics()).toMatchObject({ sourceHealthy: false, rateLimits: 2 });
   });
 });

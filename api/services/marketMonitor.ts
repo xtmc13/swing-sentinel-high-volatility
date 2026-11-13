@@ -188,6 +188,8 @@ export class MarketMonitor {
   private states = new Map<string, SymbolState>();
   private groups = new Set<ConnectionGroup>();
   private restTimer: ReturnType<typeof setInterval> | null = null;
+  private recoveryInFlight: Promise<void> | null = null;
+  private recoveryNotBefore = 0;
   private reconnects = 0;
   private messages = 0;
   private malformedMessages = 0;
@@ -289,6 +291,7 @@ export class MarketMonitor {
     this.maxLatencyMs = null;
     this.source = this.client.dataSource;
     this.runSourceGeneration = this.client.sourceGeneration;
+    this.recoveryNotBefore = 0;
     this.sourceHealthy = true;
     this.running = true;
     const generation = this.generation;
@@ -683,7 +686,40 @@ export class MarketMonitor {
     return quality;
   }
 
-  async recoverDegraded(symbols?: string[]) {
+  private candleOnlyWithFreshWs(state: SymbolState): boolean {
+    if (!this.candleService || !state.connected || state.transportReason !== null || !state.snapshot) return false;
+    let health: CandleHealth;
+    try {
+      health = this.candleService.getHealth(state.symbol);
+    } catch {
+      return false;
+    }
+    if (health.state === "LIVE_STREAMING" && state.candleError === null) return false;
+    const snapshot = state.snapshot;
+    const current = this.now();
+    const bookAge = current - snapshot.bookTime;
+    const markAge = current - snapshot.markTime;
+    return Number.isFinite(snapshot.bid) && snapshot.bid > 0
+      && Number.isFinite(snapshot.ask) && snapshot.ask >= snapshot.bid
+      && Number.isFinite(snapshot.markPrice) && snapshot.markPrice > 0
+      && Number.isSafeInteger(snapshot.bookTime) && Number.isSafeInteger(snapshot.markTime)
+      && bookAge >= 0 && bookAge <= this.bookStaleMs
+      && markAge >= 0 && markAge <= this.bookStaleMs;
+  }
+
+  async recoverDegraded(symbols?: string[]): Promise<void> {
+    if (this.recoveryInFlight) return this.recoveryInFlight;
+    const recovery = this.performRecovery(symbols);
+    this.recoveryInFlight = recovery;
+    try {
+      await recovery;
+    } finally {
+      if (this.recoveryInFlight === recovery) this.recoveryInFlight = null;
+    }
+  }
+
+  private async performRecovery(symbols?: string[]): Promise<void> {
+    if (this.now() < this.recoveryNotBefore) return;
     const generation = this.generation;
     const source = this.source;
     const selected = symbols
@@ -691,7 +727,7 @@ export class MarketMonitor {
       : [...this.states.values()].filter((state) => !this.refreshSymbol(state).valid).map((state) => state.symbol);
     await Promise.all(selected.map(async (symbol) => {
       const state = this.states.get(symbol);
-      if (!state) return;
+      if (!state || this.candleOnlyWithFreshWs(state)) return;
       const isCurrent = () => this.running
         && this.generation === generation
         && this.source === source
@@ -714,7 +750,11 @@ export class MarketMonitor {
         const cooldown = error instanceof BinanceCooldownError;
         const errorName = error instanceof Error ? error.name : "";
         const networkFailure = error instanceof BinanceNetworkError || errorName === "AbortError" || errorName === "TimeoutError";
-        if (status === 418 || status === 429 || cooldown) this.rateLimits += 1;
+        if (status === 418 || status === 429 || cooldown) {
+          this.rateLimits += 1;
+          this.recoveryNotBefore = Math.max(this.recoveryNotBefore,
+            cooldown ? error.blockedUntil : this.now() + 60_000);
+        }
         if (networkFailure || cooldown || status === 418 || status === 429 || (status !== null && status >= 500)) {
           this.sourceHealthy = false;
           for (const pooled of this.states.values()) {

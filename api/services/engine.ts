@@ -162,6 +162,8 @@ export class TradingEngine {
   private readonly processedSwingCloses = new Set<string>();
   private lastPositionCheck = 0;
   private lastUniverseRefresh = 0;
+  private universeRetryNotBefore = 0;
+  private lastTickError: { message: string; loggedAt: number } | null = null;
   private generation = 0;
   private readonly symbolGenerations = new Map<string, number>();
   private monitorKey = "";
@@ -290,9 +292,17 @@ export class TradingEngine {
   }
 
   private async refreshUniverseIfDue() {
-    if (!this.markets.length || this.deps.now() - this.lastUniverseRefresh >= 300_000) {
-      await this.refreshMarkets();
-      return true;
+    const now = this.deps.now();
+    if (now < this.universeRetryNotBefore) return false;
+    if (!this.markets.length || now - this.lastUniverseRefresh >= 300_000) {
+      try {
+        await this.refreshMarkets();
+        this.universeRetryNotBefore = 0;
+        return true;
+      } catch (error) {
+        this.universeRetryNotBefore = now + 5_000;
+        throw error;
+      }
     }
     return false;
   }
@@ -728,8 +738,15 @@ export class TradingEngine {
         else log.error("equity snapshot skipped: position valuation unavailable", { issues: snapshot.valuationIssues });
         this.lastSnapshot = this.deps.now();
       }
+      this.lastTickError = null;
     } catch (error) {
-      log.error("engine tick failed", { error: error instanceof Error ? error.message : String(error) });
+      const message = error instanceof Error ? error.message : String(error);
+      const now = this.deps.now();
+      if (!this.lastTickError || this.lastTickError.message !== message
+        || now - this.lastTickError.loggedAt >= 5_000) {
+        log.error("engine tick failed", { error: message });
+        this.lastTickError = { message, loggedAt: now };
+      }
     } finally {
       this.ticking = false;
     }

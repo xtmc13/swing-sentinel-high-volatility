@@ -653,8 +653,8 @@ describe("CandleService review failure atomicity", () => {
     expect(closed).not.toHaveBeenCalled();
   });
 
-  it("settles every listener, reports partial notification, and suppresses stale replay after listener failure", async () => {
-    const { service, client } = setup();
+  it("settles every listener and records consumer failure without automatic candle REST recovery", async () => {
+    const { service, client } = setup({ closeCheckIntervalMs: 5 });
     await service.start(["BTCUSDT"], 7);
     const first = vi.fn();
     const third = vi.fn();
@@ -662,6 +662,7 @@ describe("CandleService review failure atomicity", () => {
     service.onClosed(() => { throw new Error("listener exploded"); });
     service.onClosed(third);
     await service.ingest(trade());
+    const callsBeforeClose = client.calls.length;
     now += 60_000;
 
     await expect(service.ingest(trade({
@@ -672,16 +673,15 @@ describe("CandleService review failure atomicity", () => {
 
     expect(first).toHaveBeenCalledTimes(1);
     expect(third).toHaveBeenCalledTimes(1);
-    expect(service.getHealth("BTCUSDT")).toMatchObject({ state: "RECOVERING" });
-    expect(service.getHealth("BTCUSDT").errorReason).toMatch(/closed listener.*1 failed/i);
-    await expect(service.getCandles("BTCUSDT", "1m", 4)).rejects.toMatchObject({ state: "RECOVERING" });
+    expect(service.getHealth("BTCUSDT")).toMatchObject({
+      state: "LIVE_STREAMING",
+      errorReason: null,
+      consumerError: expect.stringMatching(/closed listener.*1 failed/i),
+    });
+    expect((await service.getCandles("BTCUSDT", "1m", 4)).at(-1)?.volume).toBe(2);
 
-    const original = client.handler;
-    client.handler = async (...args) => (await original(...args)).map(bar =>
-      args[1] === "1m" && bar.time === (T0 + 12 * 3_600_000) / 1000 ? { ...bar, volume: 2 } : bar
-    );
-    now += 5_000;
-    await service.handleReconnect("BTCUSDT");
+    await new Promise(resolve => setTimeout(resolve, 20));
+    expect(client.calls).toHaveLength(callsBeforeClose);
     expect(service.getHealth("BTCUSDT").state).toBe("LIVE_STREAMING");
     expect(first).toHaveBeenCalledTimes(1);
     expect(third).toHaveBeenCalledTimes(1);
@@ -1162,5 +1162,206 @@ describe("CandleService final review regressions", () => {
     expect(service.getHealth("BTCUSDT").state).toBe("LIVE_STREAMING");
     expect(client.calls.length).toBeGreaterThan(callsAfterCooldown);
     monitor.stop();
+  });
+});
+
+describe("CandleService recovery convergence", () => {
+  it("drains a post-commit gated arrival without another authoritative restore", async () => {
+    const { service, client, repository } = setup();
+    await service.start(["BTCUSDT"], 7);
+    await service.ingest(trade());
+    const gate = deferred();
+    repository.saveGate = gate.promise;
+
+    const recovering = service.handleReconnect("BTCUSDT");
+    await vi.waitFor(() => expect(repository.saveWaiting).toBe(true));
+    const callsAtCommit = client.calls.length;
+    await service.ingest(trade({
+      aggregateTradeId: 6001,
+      tradeTime: trade().tradeTime + 1000,
+      eventTime: trade().eventTime + 1000,
+      quantity: 3,
+    }));
+    gate.resolve();
+    await recovering;
+
+    expect(service.getHealth("BTCUSDT")).toMatchObject({ state: "LIVE_STREAMING", bufferedTrades: 0 });
+    expect(service.getFormingCandle("BTCUSDT", "1m")?.volume).toBe(5);
+    expect(client.calls).toHaveLength(callsAtCommit);
+  });
+
+  it("converges with arrivals on consecutive commits without requiring a quiescent buffer", async () => {
+    const { service, client, repository } = setup();
+    await service.start(["BTCUSDT"], 7);
+    const save = repository.saveCursorAndBars.bind(repository);
+    let enabled = true;
+    let arrivals = 0;
+    repository.saveCursorAndBars = async (...args) => {
+      if (!enabled) return save(...args);
+      const gate = deferred();
+      repository.saveGate = gate.promise;
+      const saving = save(...args);
+      await vi.waitFor(() => expect(repository.saveWaiting).toBe(true));
+      if (arrivals < 3) {
+        arrivals += 1;
+        void service.ingest(trade({
+          aggregateTradeId: 6100 + arrivals,
+          tradeTime: trade().tradeTime + arrivals * 1000,
+          eventTime: trade().eventTime + arrivals * 1000,
+        }));
+      }
+      gate.resolve();
+      await saving;
+    };
+    const callsBeforeRecovery = client.calls.length;
+    try {
+      await service.handleReconnect("BTCUSDT");
+    } finally {
+      enabled = false;
+      repository.saveCursorAndBars = save;
+    }
+
+    expect(arrivals).toBe(1);
+    expect(client.calls).toHaveLength(callsBeforeRecovery + 5);
+    expect(service.getHealth("BTCUSDT")).toMatchObject({ state: "LIVE_STREAMING", bufferedTrades: 0 });
+    expect(service.getFormingCandle("BTCUSDT", "1m")?.volume).toBe(2);
+  });
+
+  it("does not rewrite an unchanged loaded history window after a successful commit", async () => {
+    const { service, repository } = setup();
+    await seedCompleteHistory(repository);
+
+    await service.start(["BTCUSDT"], 7);
+
+    expect(service.getHealth("BTCUSDT").state).toBe("LIVE_STREAMING");
+    expect(repository.savedUpdates).toEqual([]);
+  });
+
+  it("converges after overflow while preserving exact parity for unverified forming closes", async () => {
+    const { service, client, repository } = setup({ maxBufferedTrades: 2 });
+    await service.start(["BTCUSDT"], 7);
+    await service.ingest(trade({ aggregateTradeId: 6200, price: 500, quantity: 9 }));
+    const restGate = deferred();
+    const commitGate = deferred();
+    const original = client.handler;
+    let blockRest = true;
+    client.handler = async (...args) => {
+      if (blockRest) await restGate.promise;
+      return original(...args);
+    };
+    repository.saveGate = commitGate.promise;
+
+    const recovering = service.handleReconnect("BTCUSDT");
+    for (let index = 1; index <= 3; index += 1) {
+      await service.ingest(trade({
+        aggregateTradeId: 6200 + index,
+        tradeTime: trade().tradeTime + index * 1000,
+        eventTime: trade().eventTime + index * 1000,
+        price: 500 + index,
+      }));
+    }
+    blockRest = false;
+    restGate.resolve();
+    await vi.waitFor(() => expect(repository.saveWaiting).toBe(true));
+    const callsAtCommit = client.calls.length;
+    await service.ingest(trade({
+      aggregateTradeId: 6204,
+      tradeTime: trade().tradeTime + 4000,
+      eventTime: trade().eventTime + 4000,
+      price: 504,
+    }));
+    commitGate.resolve();
+    await recovering;
+
+    expect(service.getHealth("BTCUSDT")).toMatchObject({ state: "LIVE_STREAMING", bufferedTrades: 0 });
+    expect(client.calls).toHaveLength(callsAtCommit);
+    expect(service.getFormingCandle("BTCUSDT", "5m")?.close).toBe(504);
+
+    now += 300_000;
+    await service.ingest(trade({
+      aggregateTradeId: 6205,
+      tradeTime: trade().tradeTime + 300_000,
+      eventTime: trade().eventTime + 300_000,
+    }));
+
+    expect(service.getHealth("BTCUSDT")).toMatchObject({ state: "LIVE_STREAMING", bufferedTrades: 0 });
+    const repaired = await repository.loadBars("MAINNET", "BTCUSDT", "5m", 4);
+    expect(repaired.at(-2)?.candle).toMatchObject({ close: 100, volume: 1 });
+    expect(repaired.some(bar => bar.candle.close === 500 || bar.candle.volume >= 9)).toBe(false);
+  });
+
+  it("bounds global recovery concurrency and request count across a symbol pool", async () => {
+    const { service, client } = setup({ recoveryConcurrency: 2 } as Partial<CandleServiceOptions>);
+    const gate = deferred();
+    const original = client.handler;
+    let active = 0;
+    let maximumActive = 0;
+    client.handler = async (...args) => {
+      active += 1;
+      maximumActive = Math.max(maximumActive, active);
+      try {
+        await gate.promise;
+        return await original(...args);
+      } finally {
+        active -= 1;
+      }
+    };
+    const symbols = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "DOGEUSDT", "ADAUSDT"];
+    const starting = service.start(symbols, 7);
+    await vi.waitFor(() => expect(client.calls.length).toBeGreaterThan(0));
+    await new Promise(resolve => setImmediate(resolve));
+    gate.resolve();
+    await starting;
+
+    expect(maximumActive).toBe(2);
+    expect(client.calls).toHaveLength(symbols.length * INTERVALS.length);
+    expect(service.getHealth().every(health => health.state === "LIVE_STREAMING")).toBe(true);
+  });
+
+  it("coalesces scheduled retries while an earlier recovery is still in flight", async () => {
+    vi.useFakeTimers();
+    const { service, client } = setup({ closeCheckIntervalMs: 10, recoveryBackoffMs: 50 });
+    await service.start(["BTCUSDT"], 7);
+    const callsBeforeRecovery = client.calls.length;
+    const gate = deferred();
+    const original = client.handler;
+    let blocked = true;
+    client.handler = async (...args) => {
+      if (blocked) await gate.promise;
+      return original(...args);
+    };
+
+    const recovering = service.handleReconnect("BTCUSDT");
+    await vi.waitFor(() => expect(client.calls.length).toBeGreaterThan(callsBeforeRecovery));
+    now += 60;
+    await vi.advanceTimersByTimeAsync(60);
+    const countWhileBlocked = service.getHealth("BTCUSDT").recoveryCount;
+    blocked = false;
+    gate.resolve();
+    await recovering;
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(countWhileBlocked).toBe(1);
+    expect(client.calls).toHaveLength(callsBeforeRecovery + 5);
+    expect(service.getHealth("BTCUSDT").state).toBe("LIVE_STREAMING");
+  });
+
+  it("cancels pooled recovery waiters on stop without post-stop requests", async () => {
+    const { service, client } = setup({ recoveryConcurrency: 1 } as Partial<CandleServiceOptions>);
+    const gate = deferred();
+    const original = client.handler;
+    client.handler = async (...args) => {
+      await gate.promise;
+      return original(...args);
+    };
+
+    const starting = service.start(["BTCUSDT", "ETHUSDT"], 7);
+    await vi.waitFor(() => expect(client.calls.length).toBeGreaterThan(0));
+    const stopping = service.stop();
+    gate.resolve();
+    await Promise.all([starting, stopping]);
+
+    expect(client.calls.some(call => call.symbol === "ETHUSDT")).toBe(false);
+    expect(service.getHealth("ETHUSDT").state).toBe("STOPPED");
   });
 });

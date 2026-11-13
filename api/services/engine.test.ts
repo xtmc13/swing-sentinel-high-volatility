@@ -1410,4 +1410,40 @@ describe("三态引擎编排", () => {
     await h.engine.refreshMarkets();
     expect(h.monitoredSymbols.at(-1)).toEqual(["BTCUSDT", "SOLUSDT"]);
   });
+
+  it("backs off failed universe refreshes and throttles repeated tick error logs", async () => {
+    const { log } = await import("../lib/logger");
+    const errorLog = vi.spyOn(log, "error").mockImplementation(() => undefined);
+    const getMarkets = vi.fn(async () => { throw new Error("universe REST unavailable"); });
+    const h = harness({
+      dependencies: {
+        market: {
+          dataSource: "MAINNET",
+          sourceGeneration: 0,
+          isConnected: true,
+          getMarkets,
+          getMarketSnapshot: vi.fn(),
+          getCandles: vi.fn(),
+          getBaselineCandles: vi.fn(),
+        },
+      },
+    });
+    h.engine.markets = [];
+
+    try {
+      await h.engine.tick();
+      h.advance(1000);
+      await h.engine.tick();
+      expect(getMarkets).toHaveBeenCalledTimes(1);
+      expect(errorLog).toHaveBeenCalledTimes(1);
+
+      h.advance(4000);
+      await h.engine.tick();
+      expect(getMarkets).toHaveBeenCalledTimes(2);
+      expect(errorLog).toHaveBeenCalledTimes(2);
+      expect(errorLog).toHaveBeenLastCalledWith("engine tick failed", { error: "universe REST unavailable" });
+    } finally {
+      errorLog.mockRestore();
+    }
+  });
 });

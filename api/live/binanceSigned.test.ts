@@ -103,6 +103,26 @@ describe("Binance signed mainnet client", () => {
     expect(url.searchParams.get("signature")).toBeTruthy();
   });
 
+  it("does not future-date signed timestamps after the time request waits in the budget", async () => {
+    let currentTime = NOW;
+    const budget = new BinanceRequestBudget({
+      store: new InMemoryBinanceCooldownStore(),
+      now: () => currentTime,
+    });
+    vi.spyOn(budget, "beforeRequest").mockImplementationOnce(async () => {
+      currentTime += 60_000;
+    });
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(jsonResponse({ serverTime: NOW }))
+      .mockResolvedValueOnce(jsonResponse([]));
+    const client = clientWith(fetchMock, { now: () => currentTime, budget });
+
+    await client.positionRisk("BTCUSDT");
+
+    expect(client.serverTimeOffsetMs).toBe(-60_000);
+    expect(requestUrl(fetchMock, 1).searchParams.get("timestamp")).toBe(String(NOW));
+  });
+
   it("shares one server-time sync across concurrent signed reads", async () => {
     const fetchMock = vi.fn()
       .mockResolvedValueOnce(jsonResponse({ serverTime: NOW }))
@@ -115,7 +135,7 @@ describe("Binance signed mainnet client", () => {
     expect(fetchMock.mock.calls.filter((call) => String(call[0]).includes("/fapi/v1/time"))).toHaveLength(1);
   });
 
-  it("sanitizes exchange errors without reflecting credentials, signatures, or response text", async () => {
+  it("adds sanitized endpoint diagnostics without reflecting query values, credentials, signatures, or response text", async () => {
     const secretBody = JSON.stringify({
       code: -1102,
       msg: "test-key test-secret 3c006375c631729ab444c2afb86bee2999c35b6eeec838b8f96697e8f096d7b3 sensitive-body",
@@ -125,16 +145,20 @@ describe("Binance signed mainnet client", () => {
       .mockResolvedValueOnce(new Response(secretBody, { status: 400 }));
     const client = clientWith(fetchMock);
 
-    const error = await client.account().catch((caught: unknown) => caught);
+    const error = await client.userTrades({ symbol: "SENSITIVE_SYMBOL" }).catch((caught: unknown) => caught);
 
     expect(error).toBeInstanceOf(BinanceSignedError);
     expect((error as BinanceSignedError).status).toBe(400);
     expect((error as BinanceSignedError).code).toBe(-1102);
-    expect((error as Error).message).toBe("Binance request failed with status 400");
+    expect((error as Error).message).toContain("GET /fapi/v1/userTrades");
+    expect((error as Error).message).toContain("400");
+    expect((error as Error).message).toContain("-1102");
+    expect((error as Error).message).not.toContain("SENSITIVE_SYMBOL");
     expect((error as Error).message).not.toContain("sensitive-body");
     expect((error as Error).message).not.toContain("test-key");
     expect((error as Error).message).not.toContain("test-secret");
     expect((error as Error).message).not.toContain("3c006375");
+    expect((error as Error).message).not.toContain(requestUrl(fetchMock, 1).searchParams.get("signature")!);
   });
 
   it("sanitizes network failures", async () => {

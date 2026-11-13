@@ -256,10 +256,9 @@ export class BinanceSignedClient {
   }
 
   async syncServerTime(): Promise<void> {
-    const localTime = this.now();
     const response = await this.perform<{ serverTime: number }>("GET", "/fapi/v1/time", {}, false, false, 0);
     if (!Number.isFinite(response.serverTime)) throw new BinanceSignedError("Binance returned an invalid server time");
-    this.offsetMs = response.serverTime - localTime;
+    this.offsetMs = response.serverTime - this.now();
   }
 
   account(): Promise<BinanceAccountResponse> {
@@ -414,10 +413,10 @@ export class BinanceSignedClient {
           await this.sleep(cooldown ? Math.max(0, cooldown.blockedUntil - this.now()) : 60_000);
           continue;
         }
-        throw new BinanceSignedError(`Binance request failed with status ${response.status}`, {
-          status: response.status,
-          code,
-        });
+        throw new BinanceSignedError(
+          `Binance ${method} ${path} request failed with status ${response.status}${code === undefined ? "" : ` (code ${code})`}`,
+          { status: response.status, code },
+        );
       }
       return body as T;
     }

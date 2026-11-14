@@ -481,6 +481,7 @@ interface ReconciliationServiceOptions {
   store: ReconciliationStore;
   recovery: OrderRecovery;
   accounting?: { synchronize(): Promise<void> };
+  accountingHealthy?: () => boolean;
   accountMode?: OrderWireAccountMode;
   seedFor?: (order: LiveOrder) => Promise<LivePositionSeed>;
   ledger?: { listLedgerEntries(): Promise<LiveLedgerEntry[]> };
@@ -767,6 +768,19 @@ export class ReconciliationService {
         message: `REST 对账失败，保持新开仓冻结 (${failure})`,
         localIdentity: "reconciliation",
         mismatchKind: failure,
+      }));
+    }
+
+    if (this.options.accountingHealthy && !this.options.accountingHealthy()) {
+      issues.push(await this.issue({
+        category: "REST_RECONCILIATION",
+        severity: "CRITICAL",
+        symbol: null,
+        expectedValue: null,
+        actualValue: null,
+        message: "账本同步未成功或已陈旧，保持新开仓冻结",
+        localIdentity: "accounting",
+        mismatchKind: "accounting-unhealthy",
       }));
     }
 

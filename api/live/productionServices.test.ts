@@ -941,6 +941,96 @@ describe("production service composition with fake exchange", () => {
     }
   });
 
+  it("keeps production admission frozen when initial accounting fails", async () => {
+    const now = () => 1_800_000_000_000;
+    const socket = new FakeSocket();
+    const { client, placeOrder } = fakeClient(now);
+    vi.spyOn(client, "income").mockRejectedValue(new Error("income offline"));
+    const settings = { ...DEFAULT_SETTINGS, executionMode: "LIVE_MAINNET" as const, leverageMode: "FIXED" as const, fixedLeverage: 2 };
+    const store = finalGateDatabase(settings);
+    const services = createBinanceProductionLiveServices({
+      env: {
+        LIVE_TRADING_ENABLED: "true", BINANCE_MAINNET_API_KEY: "fake-key",
+        BINANCE_MAINNET_API_SECRET: "fake-secret", BINANCE_MAINNET_ALLOWED_SYMBOLS: "BTCUSDT",
+      },
+      db: store.db, client, orderStore: new InMemoryLiveOrderStore(),
+      reconciliationStore: new InMemoryReconciliationStore(), accountingStore: new InMemoryAccountingStore(),
+      dailyRisk: { evaluate: async (_dayKey, equity) => ({ dayStartEquity: equity, dailyLocked: false }) },
+      getSettings: async () => settings, socketFactory: () => socket, now, accountMode: ACCOUNT_MODE,
+    });
+    const signal: Opportunity = {
+      id: "initial-accounting-failure", signalId: "initial-accounting-failure", strategyType: "SWING",
+      symbol: "BTCUSDT", side: "LONG", status: "READY", score: 1, regime: "NORMAL",
+      entry: 100, stop: 99.5, target: 101.1, stopDistancePct: 0.5, rewardRisk: 2.2,
+      leverage: 2, marginPct: 2, riskPct: 0.01, reasons: [], signalCloseTime: now(), signalTime: now(),
+      expiryTime: now() + 60_000, triggerPrice: 100, limitPrice: 100, stateVersion: 1,
+      sourceGeneration: 1, detectorVersion: "test", configVersion: "test", createdAt: new Date(now()).toISOString(),
+    };
+    try {
+      await services.start();
+
+      await expect(services.preflight()).resolves.toMatchObject({ ready: false });
+      await services.adapter.open(signal).catch(() => undefined);
+      expect(placeOrder).not.toHaveBeenCalled();
+    } finally {
+      await services.stop();
+    }
+  });
+
+  it("recovers production admission only after accounting succeeds and reconciliation is clean", async () => {
+    vi.useFakeTimers();
+    let now = 1_800_000_000_000;
+    const socket = new FakeSocket();
+    const { client, placeOrder } = fakeClient(() => now);
+    let incomeFails = false;
+    vi.spyOn(client, "income").mockImplementation(async () => {
+      if (incomeFails) throw new Error("income offline");
+      return [];
+    });
+    const settings = { ...DEFAULT_SETTINGS, executionMode: "LIVE_MAINNET" as const, leverageMode: "FIXED" as const, fixedLeverage: 2 };
+    const store = finalGateDatabase(settings);
+    const services = createBinanceProductionLiveServices({
+      env: {
+        LIVE_TRADING_ENABLED: "true", BINANCE_MAINNET_API_KEY: "fake-key",
+        BINANCE_MAINNET_API_SECRET: "fake-secret", BINANCE_MAINNET_ALLOWED_SYMBOLS: "BTCUSDT",
+      },
+      db: store.db, client, orderStore: new InMemoryLiveOrderStore(),
+      reconciliationStore: new InMemoryReconciliationStore(), accountingStore: new InMemoryAccountingStore(),
+      dailyRisk: { evaluate: async (_dayKey, equity) => ({ dayStartEquity: equity, dailyLocked: false }) },
+      getSettings: async () => settings, socketFactory: () => socket, now: () => now,
+      reconciliationIntervalMs: 5_000, accountingIntervalMs: 60_000, accountMode: ACCOUNT_MODE,
+    });
+    const signal = (id: string): Opportunity => ({
+      id, signalId: id, strategyType: "SWING", symbol: "BTCUSDT", side: "LONG", status: "READY",
+      score: 1, regime: "NORMAL", entry: 100, stop: 99.5, target: 101.1, stopDistancePct: 0.5,
+      rewardRisk: 2.2, leverage: 2, marginPct: 2, riskPct: 0.01, reasons: [],
+      signalCloseTime: now, signalTime: now, expiryTime: now + 60_000, triggerPrice: 100,
+      limitPrice: 100, stateVersion: 1, sourceGeneration: 1, detectorVersion: "test",
+      configVersion: "test", createdAt: new Date(now).toISOString(),
+    });
+    try {
+      await services.start();
+      await expect(services.preflight()).resolves.toMatchObject({ ready: true });
+
+      incomeFails = true;
+      now += 65_000;
+      await vi.advanceTimersByTimeAsync(65_000);
+      await expect(services.preflight()).resolves.toMatchObject({ ready: false });
+      await services.adapter.open(signal("accounting-failed")).catch(() => undefined);
+      expect(placeOrder).not.toHaveBeenCalled();
+
+      incomeFails = false;
+      now += 60_000;
+      await vi.advanceTimersByTimeAsync(60_000);
+      await expect(services.preflight()).resolves.toMatchObject({ ready: true });
+      await services.adapter.open(signal("accounting-recovered")).catch(() => undefined);
+      expect(placeOrder).toHaveBeenCalledTimes(1);
+    } finally {
+      await services.stop();
+      vi.useRealTimers();
+    }
+  });
+
   it("includes account mode in read-only preflight", async () => {
     const now = () => 1_800_000_000_000;
     const { client } = fakeClient(now);

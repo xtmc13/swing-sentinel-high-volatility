@@ -611,6 +611,17 @@ export function createBinanceProductionLiveServices(options: ProductionServicesO
     },
   });
 
+  const accountingIntervalMs = options.accountingIntervalMs ?? 60_000;
+  let accountingLastSuccessAt: number | null = null;
+  let accountingFailed = false;
+  let accountingTimer: ReturnType<typeof setInterval> | null = null;
+  let accountingInFlight: Promise<void> | null = null;
+  const accountingHealthy = () => {
+    const current = now();
+    return !accountingFailed && accountingLastSuccessAt !== null
+      && accountingLastSuccessAt <= current
+      && current - accountingLastSuccessAt <= accountingIntervalMs + 10_000;
+  };
   const accounting = new LiveAccountingSynchronizer({
     client,
     store: accountingStore,
@@ -622,6 +633,7 @@ export function createBinanceProductionLiveServices(options: ProductionServicesO
     orders,
     store: reconciliationStore,
     recovery: adapter.machine,
+    accountingHealthy,
     accountMode: options.accountMode,
     seedFor: currentSeed,
     ledger: accountingStore,
@@ -631,8 +643,6 @@ export function createBinanceProductionLiveServices(options: ProductionServicesO
   let running = false;
   let lastRunAt: number | null = null;
   let timer: ReturnType<typeof setInterval> | null = null;
-  let accountingTimer: ReturnType<typeof setInterval> | null = null;
-  let accountingInFlight: Promise<void> | null = null;
   let reconcileTail: Promise<void> = Promise.resolve();
   let markFirstReconcile: (() => void) | null = null;
   const firstReconcile = new Promise<void>((resolve) => { markFirstReconcile = resolve; });
@@ -653,7 +663,11 @@ export function createBinanceProductionLiveServices(options: ProductionServicesO
   };
   const synchronizeAccounting = (): Promise<void> => {
     if (accountingInFlight) return accountingInFlight;
-    const pending = accounting.synchronize().catch((error) => {
+    const pending = accounting.synchronize().then(() => {
+      accountingLastSuccessAt = now();
+      accountingFailed = false;
+    }).catch((error) => {
+      accountingFailed = true;
       log.error("accounting synchronization failed", {
         error: sanitizedErrorMessage(error, "ACCOUNTING"),
       });
@@ -775,6 +789,7 @@ export function createBinanceProductionLiveServices(options: ProductionServicesO
         reasons.push("REST 对账未运行或已陈旧");
       }
       if (issueSummary.severeIssues > 0) reasons.push("存在未解决的严重对账问题");
+      if (!accountingHealthy()) reasons.push("账本同步未成功或已陈旧");
       return { ready: reasons.length === 0, reasons: [...new Set(reasons)], checkedAt: new Date(checkedAt).toISOString() };
     } catch (error) {
       fresh.clear();
@@ -801,6 +816,7 @@ export function createBinanceProductionLiveServices(options: ProductionServicesO
     async start() {
       if (running) return;
       await admission.suspend();
+      await synchronizeAccounting();
       const streamStart = stream.start();
       void streamStart.catch((error) => {
         running = false;
@@ -813,8 +829,7 @@ export function createBinanceProductionLiveServices(options: ProductionServicesO
       if (lastRunAt === null) lastRunAt = now();
       const interval = options.reconciliationIntervalMs ?? 5_000;
       timer = setInterval(() => { void reconcile(); }, interval);
-      void synchronizeAccounting();
-      accountingTimer = setInterval(() => { void synchronizeAccounting(); }, options.accountingIntervalMs ?? 60_000);
+      accountingTimer = setInterval(() => { void synchronizeAccounting(); }, accountingIntervalMs);
     },
     async stop() {
       running = false;

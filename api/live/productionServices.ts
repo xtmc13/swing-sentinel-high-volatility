@@ -69,6 +69,7 @@ import {
 import type { LiveOrder, LiveOrderStore, LivePositionSeed } from "./orderStateMachine";
 import type { OrderWireAccountMode } from "./orderWire";
 import { UserDataStream, type UserDataSocket } from "./userDataStream";
+import { sanitizedErrorMessage } from "./errorDiagnostics";
 import type { ProductionLiveServices } from "./productionRuntime";
 
 export interface ProductionServicesOptions {
@@ -739,9 +740,10 @@ export function createBinanceProductionLiveServices(options: ProductionServicesO
         reasons.push("存在未解决的严重对账问题");
       }
       return { ready: reasons.length === 0, reasons: [...new Set(reasons)], checkedAt: new Date(checkedAt).toISOString() };
-    } catch {
+    } catch (error) {
       fresh.clear();
-      return { ready: false, reasons: ["主网签名预检失败"], checkedAt: null };
+      const diagnostic = sanitizedErrorMessage(error, "PREFLIGHT");
+      return { ready: false, reasons: [`主网签名预检失败 (${diagnostic})`], checkedAt: null };
     }
   }
 
@@ -756,7 +758,9 @@ export function createBinanceProductionLiveServices(options: ProductionServicesO
       const streamStart = stream.start();
       void streamStart.catch((error) => {
         running = false;
-        log.error("private user-data stream stopped", { error: error instanceof Error ? error.message : String(error) });
+        log.error("private user-data stream stopped", {
+          error: sanitizedErrorMessage(error, "PRIVATE_WS_RECONCILIATION"),
+        });
       });
       await Promise.race([firstReconcile, streamStart]);
       running = true;

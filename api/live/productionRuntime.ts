@@ -24,6 +24,9 @@ const disconnectedPrivateWs = (): PrivateWsHealth => ({
   configured: false,
   running: false,
   connected: false,
+  reconciling: false,
+  lastError: null,
+  lastFailureAt: null,
   lastMessageAt: null,
   reconnects: 0,
 });

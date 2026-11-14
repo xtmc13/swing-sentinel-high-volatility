@@ -19,6 +19,7 @@ import { liveControls, livePositions, positions } from "@db/schema";
 import { getDb } from "../queries/connection";
 import { addEvent, getOutstandingOrderCounts, getSettings, switchExecutionModeAtomic } from "../queries/trading";
 import { log } from "../lib/logger";
+import { sanitizedErrorMessage } from "../live/errorDiagnostics";
 import {
   closePaperPosition,
   emergencyStop,
@@ -386,15 +387,18 @@ export class ExecutionCoordinator {
   async manage(): Promise<void> {
     const adapter = (await this.adapter(await this.settings()));
     const errors: unknown[] = [];
-    for (const stage of [
-      () => adapter.manage(),
-      () => this.manageMomentumExits(),
-      () => this.manageMomentumProtection(),
-    ]) {
+    for (const [name, stage] of [
+      ["POSITION_MANAGEMENT", () => adapter.manage()],
+      ["MOMENTUM_EXITS", () => this.manageMomentumExits()],
+      ["MOMENTUM_PROTECTION", () => this.manageMomentumProtection()],
+    ] as const) {
       try {
         await stage();
       } catch (error) {
-        errors.push(error);
+        const nested = typeof error === "object" && error !== null && "errors" in error
+          ? (error as { errors: unknown }).errors : null;
+        const causes = Array.isArray(nested) ? nested : [error];
+        for (const cause of causes) errors.push(new Error(sanitizedErrorMessage(cause, name)));
       }
     }
     if (errors.length) throw new AggregateError(errors, "一个或多个持仓管理阶段失败");
@@ -576,6 +580,9 @@ export class ExecutionCoordinator {
       configured: false,
       running: false,
       connected: false,
+      reconciling: false,
+      lastError: null,
+      lastFailureAt: null,
       lastMessageAt: null,
       reconnects: 0,
     };

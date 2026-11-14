@@ -1,4 +1,5 @@
-import { and, asc, desc, eq, like, lte, ne, notInArray, sql } from "drizzle-orm";
+import { createHash } from "node:crypto";
+import { and, asc, desc, eq, inArray, like, ne, notInArray, sql } from "drizzle-orm";
 import { liveAccountSnapshots, liveIntents, reconciliationIssues } from "@db/schema";
 import type { LiveLedgerEntry } from "./accounting";
 import type {
@@ -7,6 +8,7 @@ import type {
   BinancePositionRisk,
 } from "./binanceSigned";
 import { addDecimals, compareDecimals, decimal, subtractDecimals, type DecimalString } from "./decimal";
+import { sanitizedErrorMessage } from "./errorDiagnostics";
 import type { LiveDatabase } from "./livePersistence";
 import type {
   LiveOrder,
@@ -39,9 +41,36 @@ export interface ReconciliationIssue {
   message: string;
   detectedAt: number;
   resolvedAt: number | null;
+  fingerprint: string;
+  occurrenceCount: number;
+  lastDetectedAt: number;
 }
 
-export type NewReconciliationIssue = Omit<ReconciliationIssue, "id" | "status" | "resolvedAt">;
+export type NewReconciliationIssue = Omit<ReconciliationIssue,
+  "id" | "status" | "resolvedAt" | "fingerprint" | "occurrenceCount" | "lastDetectedAt"> & {
+    localIdentity?: string | null;
+    mismatchKind?: string;
+  };
+
+export function reconciliationIssueFingerprint(issue: NewReconciliationIssue): string {
+  return createHash("sha256").update(JSON.stringify([
+    issue.category,
+    issue.symbol,
+    issue.localIdentity ?? null,
+    issue.mismatchKind ?? issue.message,
+  ])).digest("hex");
+}
+
+const AUTHORITATIVE_ISSUE_CATEGORIES: ReconciliationIssueCategory[] = [
+  "UNSETTLED_INTENT",
+  "UNPROTECTED_POSITION",
+  "BALANCE_MISMATCH",
+  "POSITION_MISMATCH",
+  "ORDER_MISMATCH",
+  "UNKNOWN_MANUAL_ORDER",
+  "UNKNOWN_MANUAL_POSITION",
+  "ACCOUNT_MODE_MISMATCH",
+];
 
 export interface LiveAccountSnapshot {
   asset: string;
@@ -72,6 +101,11 @@ export interface ReconciliationStore {
   latestAccountSnapshots(): Promise<LiveAccountSnapshot[]>;
   resolveBalanceIssues(asset: string, resolvedAt: number): Promise<void>;
   resolveTransportIssues(resolvedAt: number, detectedBefore: number): Promise<void>;
+  resolveRecoveredIssues(
+    currentFingerprints: Set<string>,
+    resolvedAt: number,
+    detectedBefore: number,
+  ): Promise<void>;
 }
 
 export class InMemoryReconciliationStore implements ReconciliationStore {
@@ -89,11 +123,26 @@ export class InMemoryReconciliationStore implements ReconciliationStore {
   }
 
   async recordIssue(issue: NewReconciliationIssue): Promise<ReconciliationIssue> {
+    const fingerprint = reconciliationIssueFingerprint(issue);
+    const existing = this.issues.find((candidate) => candidate.fingerprint === fingerprint);
+    if (existing) {
+      Object.assign(existing, issue, {
+        status: "OPEN",
+        detectedAt: existing.detectedAt,
+        resolvedAt: null,
+        occurrenceCount: existing.occurrenceCount + 1,
+        lastDetectedAt: issue.detectedAt,
+      });
+      return { ...existing };
+    }
     const recorded: ReconciliationIssue = {
       ...issue,
       id: crypto.randomUUID(),
       status: "OPEN",
       resolvedAt: null,
+      fingerprint,
+      occurrenceCount: 1,
+      lastDetectedAt: issue.detectedAt,
     };
     this.issues.push(recorded);
     return { ...recorded };
@@ -109,7 +158,7 @@ export class InMemoryReconciliationStore implements ReconciliationStore {
     return {
       openIssues: unresolved.length,
       severeIssues: unresolved.filter((issue) => issue.severity === "ERROR" || issue.severity === "CRITICAL").length,
-      lastDetectedAt: unresolved.length > 0 ? Math.max(...unresolved.map((issue) => issue.detectedAt)) : null,
+      lastDetectedAt: unresolved.length > 0 ? Math.max(...unresolved.map((issue) => issue.lastDetectedAt)) : null,
     };
   }
 
@@ -142,7 +191,22 @@ export class InMemoryReconciliationStore implements ReconciliationStore {
 
   async resolveTransportIssues(resolvedAt: number, detectedBefore: number): Promise<void> {
     for (const issue of this.issues) {
-      if (issue.category === "REST_RECONCILIATION" && issue.status !== "RESOLVED" && issue.detectedAt <= detectedBefore) {
+      if (issue.category === "REST_RECONCILIATION" && issue.status !== "RESOLVED"
+        && issue.lastDetectedAt <= detectedBefore) {
+        issue.status = "RESOLVED";
+        issue.resolvedAt = resolvedAt;
+      }
+    }
+  }
+
+  async resolveRecoveredIssues(
+    currentFingerprints: Set<string>,
+    resolvedAt: number,
+    detectedBefore: number,
+  ): Promise<void> {
+    for (const issue of this.issues) {
+      if (AUTHORITATIVE_ISSUE_CATEGORIES.includes(issue.category) && issue.status !== "RESOLVED"
+        && issue.lastDetectedAt <= detectedBefore && !currentFingerprints.has(issue.fingerprint)) {
         issue.status = "RESOLVED";
         issue.resolvedAt = resolvedAt;
       }
@@ -166,9 +230,9 @@ export class DrizzleReconciliationStore implements ReconciliationStore {
   }
 
   async recordIssue(issue: NewReconciliationIssue): Promise<ReconciliationIssue> {
-    const id = crypto.randomUUID();
+    const fingerprint = reconciliationIssueFingerprint(issue);
     await this.db.insert(reconciliationIssues).values({
-      id,
+      id: crypto.randomUUID(),
       category: issue.category,
       severity: issue.severity,
       status: "OPEN",
@@ -177,15 +241,37 @@ export class DrizzleReconciliationStore implements ReconciliationStore {
       actualValue: issue.actualValue,
       message: issue.message,
       detectedAt: new Date(issue.detectedAt),
+      issueKey: fingerprint,
+      occurrenceCount: 1,
+      lastDetectedAt: new Date(issue.detectedAt),
+    }).onDuplicateKeyUpdate({
+      set: {
+        severity: issue.severity,
+        status: "OPEN",
+        symbol: issue.symbol,
+        expectedValue: issue.expectedValue,
+        actualValue: issue.actualValue,
+        message: issue.message,
+        resolvedAt: null,
+        occurrenceCount: sql`${reconciliationIssues.occurrenceCount} + 1`,
+        lastDetectedAt: new Date(issue.detectedAt),
+      },
     });
-    return { ...issue, id, status: "OPEN", resolvedAt: null };
+    const rows = await this.db.select().from(reconciliationIssues)
+      .where(eq(reconciliationIssues.issueKey, fingerprint)).limit(1);
+    if (!rows[0]) throw new Error("Persisted reconciliation issue is missing");
+    return this.mapIssue(rows[0]);
   }
 
   async listIssues(limit?: number): Promise<ReconciliationIssue[]> {
     const query = this.db.select().from(reconciliationIssues)
       .orderBy(asc(reconciliationIssues.detectedAt), asc(reconciliationIssues.id));
     const rows = await (limit === undefined ? query : query.limit(limit));
-    return rows.map((row) => ({
+    return rows.map((row) => this.mapIssue(row));
+  }
+
+  private mapIssue(row: typeof reconciliationIssues.$inferSelect): ReconciliationIssue {
+    return {
       id: row.id,
       category: row.category as ReconciliationIssueCategory,
       severity: row.severity as ReconciliationIssue["severity"],
@@ -196,14 +282,17 @@ export class DrizzleReconciliationStore implements ReconciliationStore {
       message: row.message,
       detectedAt: row.detectedAt.getTime(),
       resolvedAt: row.resolvedAt?.getTime() ?? null,
-    }));
+      fingerprint: row.issueKey ?? `legacy:${row.id}`,
+      occurrenceCount: row.occurrenceCount,
+      lastDetectedAt: (row.lastDetectedAt ?? row.detectedAt).getTime(),
+    };
   }
 
   async getIssueSummary(): Promise<ReconciliationIssueSummary> {
     const rows = await this.db.select({
       openIssues: sql<number>`COUNT(*)`,
       severeIssues: sql<number>`COALESCE(SUM(CASE WHEN severity IN ('ERROR', 'CRITICAL') THEN 1 ELSE 0 END), 0)`,
-      lastDetectedAt: sql<string | number | null>`CAST(UNIX_TIMESTAMP(MAX(detected_at)) * 1000 AS UNSIGNED)`,
+      lastDetectedAt: sql<string | number | null>`CAST(UNIX_TIMESTAMP(MAX(COALESCE(last_detected_at, detected_at))) * 1000 AS UNSIGNED)`,
     }).from(reconciliationIssues).where(ne(reconciliationIssues.status, "RESOLVED"));
     const row = rows[0];
     return {
@@ -261,8 +350,26 @@ export class DrizzleReconciliationStore implements ReconciliationStore {
       .where(and(
         eq(reconciliationIssues.category, "REST_RECONCILIATION"),
         ne(reconciliationIssues.status, "RESOLVED"),
-        lte(reconciliationIssues.detectedAt, new Date(detectedBefore)),
+        sql`COALESCE(${reconciliationIssues.lastDetectedAt}, ${reconciliationIssues.detectedAt}) <= ${new Date(detectedBefore)}`,
       ));
+  }
+
+  async resolveRecoveredIssues(
+    currentFingerprints: Set<string>,
+    resolvedAt: number,
+    detectedBefore: number,
+  ): Promise<void> {
+    const conditions = [
+      inArray(reconciliationIssues.category, AUTHORITATIVE_ISSUE_CATEGORIES),
+      ne(reconciliationIssues.status, "RESOLVED"),
+      sql`${reconciliationIssues.issueKey} IS NOT NULL`,
+      sql`COALESCE(${reconciliationIssues.lastDetectedAt}, ${reconciliationIssues.detectedAt}) <= ${new Date(detectedBefore)}`,
+    ];
+    if (currentFingerprints.size > 0) {
+      conditions.push(notInArray(reconciliationIssues.issueKey, [...currentFingerprints]));
+    }
+    await this.db.update(reconciliationIssues).set({ status: "RESOLVED", resolvedAt: new Date(resolvedAt) })
+      .where(and(...conditions));
   }
 }
 
@@ -281,6 +388,7 @@ export interface OrderRecovery {
 export interface ReconciliationResult {
   ok: boolean;
   issues: ReconciliationIssue[];
+  error?: string;
 }
 
 export interface EntryResume {
@@ -414,6 +522,7 @@ function remoteOrderMatches(local: LiveOrder, remote: BinanceOpenOrder, dualSide
 export class ReconciliationService {
   private readonly options: ReconciliationServiceOptions;
   private readonly now: () => number;
+  private roundIssues: Map<string, ReconciliationIssue> | null = null;
 
   constructor(options: ReconciliationServiceOptions) {
     this.options = options;
@@ -424,6 +533,9 @@ export class ReconciliationService {
     const attemptStartedAt = this.now();
     const mayResume = await this.options.pauseNewEntries();
     const issues: ReconciliationIssue[] = [];
+    this.roundIssues = new Map();
+    let authoritative = false;
+    let failure: string | undefined;
     try {
       const initialOrders = await this.options.orders.listOrders();
       const positions = await this.options.orders.listOpenPositions();
@@ -443,6 +555,8 @@ export class ReconciliationService {
             expectedValue: null,
             actualValue: null,
             message: `${order.clientOrderId} 重启恢复仍未结算，禁止新开仓`,
+            localIdentity: order.intentId,
+            mismatchKind: "recovery-unresolved",
           }));
         }
       }
@@ -470,6 +584,8 @@ export class ReconciliationService {
             expectedValue: null,
             actualValue: null,
             message: `${intent.id} 处于 ${intent.status} 但没有可恢复订单，禁止新开仓`,
+            localIdentity: intent.id,
+            mismatchKind: "missing-local-order",
           }));
         }
       }
@@ -482,6 +598,8 @@ export class ReconciliationService {
             expectedValue: null,
             actualValue: null,
             message: `发现未知人工或外部订单 ${remote.clientOrderId}，仅冻结并报告`,
+            localIdentity: remote.clientOrderId,
+            mismatchKind: "unknown-remote-order",
           }));
         }
       }
@@ -497,6 +615,8 @@ export class ReconciliationService {
             expectedValue: local.originalQuantity,
             actualValue: null,
             message: `${local.clientOrderId} 在交易所工作单中无法确认`,
+            localIdentity: local.clientOrderId,
+            mismatchKind: "local-order-missing-remote",
           }));
           continue;
         }
@@ -508,6 +628,8 @@ export class ReconciliationService {
             expectedValue: decimal(local.executedQuantity),
             actualValue: decimal(remote.executedQty),
             message: `${local.clientOrderId} 的 ID、positionSide、ENTRY/REDUCE、方向、数量、成交或止损价格不一致`,
+            localIdentity: local.clientOrderId,
+            mismatchKind: "remote-order-fields",
           }));
         }
       }
@@ -524,6 +646,8 @@ export class ReconciliationService {
             expectedValue: "0",
             actualValue: decimal(remote.positionAmt),
             message: `${remote.symbol} ${remote.positionSide ?? "UNKNOWN"} 存在未知人工或外部持仓，仅冻结并报告`,
+            localIdentity: `${remote.symbol}:${remote.positionSide ?? "UNKNOWN"}`,
+            mismatchKind: "unknown-remote-position",
           }));
           continue;
         }
@@ -536,6 +660,8 @@ export class ReconciliationService {
             expectedValue: expectedQuantity,
             actualValue: decimal(remote.positionAmt),
             message: `${remote.symbol} ${remote.positionSide} 交易所与数据库持仓身份、数量或方向不一致`,
+            localIdentity: matches[0]?.id ?? `${remote.symbol}:${remote.positionSide ?? "UNKNOWN"}`,
+            mismatchKind: "remote-position-fields",
           }));
         }
       }
@@ -551,6 +677,8 @@ export class ReconciliationService {
             expectedValue: decimal(local.quantity),
             actualValue: matches.length === 0 ? "0" : decimal(matches[0].positionAmt),
             message: `${local.symbol} ${local.positionSide ?? "UNKNOWN"} 数据库持仓在交易所不存在或不唯一`,
+            localIdentity: local.id,
+            mismatchKind: "local-position-missing-remote",
           }));
         }
         if (dualSide === undefined || !this.hasProtection(local, localOrders, remoteOrders, dualSide)) {
@@ -561,6 +689,8 @@ export class ReconciliationService {
             expectedValue: decimal(local.quantity),
             actualValue: "0",
             message: `${local.symbol} ${local.positionSide ?? "UNKNOWN"} 缺少本系统同侧、数量与止损价格一致的 STOP_MARKET`,
+            localIdentity: local.id,
+            mismatchKind: "missing-protection",
           }));
         }
       }
@@ -599,6 +729,8 @@ export class ReconciliationService {
               expectedValue: decimal(difference[0]),
               actualValue: decimal(difference[1]),
               message: `${asset.asset} ${difference[2]} balance 与上次持久化快照及账本预期不一致`,
+              localIdentity: asset.asset,
+              mismatchKind: difference[2],
             }));
           }
         }
@@ -610,25 +742,35 @@ export class ReconciliationService {
           observedAt,
         });
       }
-    } catch {
+      authoritative = true;
+    } catch (error) {
+      failure = sanitizedErrorMessage(error, "REST_RECONCILIATION");
       issues.push(await this.issue({
         category: "REST_RECONCILIATION",
         severity: "CRITICAL",
         symbol: null,
         expectedValue: null,
         actualValue: null,
-        message: "REST 对账失败，保持新开仓冻结",
+        message: `REST 对账失败，保持新开仓冻结 (${failure})`,
+        localIdentity: "reconciliation",
+        mismatchKind: failure,
       }));
     }
 
-    const ok = issues.length === 0;
-    if (ok) {
-      await this.options.store.resolveTransportIssues(this.now(), attemptStartedAt);
-      await mayResume?.resume();
-    } else {
-      await mayResume?.discard();
+    if (authoritative) {
+      const resolvedAt = this.now();
+      await this.options.store.resolveTransportIssues(resolvedAt, attemptStartedAt);
+      await this.options.store.resolveRecoveredIssues(
+        new Set(issues.map((issue) => issue.fingerprint)),
+        resolvedAt,
+        attemptStartedAt,
+      );
     }
-    return { ok, issues };
+    const ok = issues.length === 0;
+    if (ok) await mayResume?.resume();
+    else await mayResume?.discard();
+    this.roundIssues = null;
+    return { ok, issues, ...(failure ? { error: failure } : {}) };
   }
 
   private async currentAccountMode(): Promise<CurrentAccountMode | null> {
@@ -687,6 +829,9 @@ export class ReconciliationService {
       || typeof configured.multiAssets !== "boolean" || !currentMode;
     const modeChanged = invalidConfigured ? true : configured.dualSide !== currentMode.dualSide
       || configured.multiAssets !== currentMode.multiAssets;
+    const modeMismatchKind = !currentMode ? "mode-read-unavailable"
+      : !configured || !ACCOUNT_FINGERPRINT.test(configured.fingerprint) || typeof configured.multiAssets !== "boolean"
+        ? "startup-mode-invalid" : "startup-mode-changed";
     if (active.size === 0) {
       if (invalidConfigured || modeChanged) {
         return [await this.issue({
@@ -696,6 +841,8 @@ export class ReconciliationService {
           expectedValue: null,
           actualValue: null,
           message: "当前账户模式与启动指纹不一致或不可证明，禁止新开仓并等待重新对账",
+          localIdentity: "account",
+          mismatchKind: modeMismatchKind,
         })];
       }
       return [];
@@ -720,6 +867,9 @@ export class ReconciliationService {
         expectedValue: null,
         actualValue: null,
         message: `${id} ${record.legacy ? "历史兼容冻结仍然有效" : "账户模式指纹变化或缺失"}，已持久冻结，禁止 submit/replace/protect/exit-retry`,
+        localIdentity: id,
+        mismatchKind: record.legacy ? "legacy-compatibility-freeze"
+          : invalidConfigured || modeChanged ? modeMismatchKind : "record-fingerprint-mismatch",
       }));
     }
     return issues;
@@ -741,8 +891,14 @@ export class ReconciliationService {
         && remoteOrderMatches(local, remote, dualSide)));
   }
 
-  private issue(issue: Omit<NewReconciliationIssue, "detectedAt">): Promise<ReconciliationIssue> {
-    return this.options.store.recordIssue({ ...issue, detectedAt: this.now() });
+  private async issue(issue: Omit<NewReconciliationIssue, "detectedAt">): Promise<ReconciliationIssue> {
+    const withDetection = { ...issue, detectedAt: this.now() };
+    const fingerprint = reconciliationIssueFingerprint(withDetection);
+    const existing = this.roundIssues?.get(fingerprint);
+    if (existing) return existing;
+    const recorded = await this.options.store.recordIssue(withDetection);
+    this.roundIssues?.set(fingerprint, recorded);
+    return recorded;
   }
 }
 

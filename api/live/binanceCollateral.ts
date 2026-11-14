@@ -32,7 +32,7 @@ export function createBinanceCrossCollateralReader(
     const collateral = account.assets.filter((asset) => asset.crossWalletBalance !== undefined
       && compareDecimals(asset.crossWalletBalance, "0") !== 0);
     const nonUsdt = collateral.filter((asset) => asset.asset !== "USDT");
-    const [rates, prices] = await Promise.all([
+    const [rates, prices] = nonUsdt.length === 0 ? [[], []] : await Promise.all([
       client.collateralRate(),
       Promise.all(nonUsdt.map(async (asset) => [asset.asset, await client.premiumIndex(`${asset.asset}USDT`)] as const)),
     ]);

@@ -15,6 +15,7 @@ import {
   type ExecutionAdapter,
 } from "./executionCoordinator";
 import { InMemoryMomentumStateStore } from "./momentumState";
+import { BinanceSignedError } from "../live/binanceSigned";
 
 const account: AccountSnapshot = {
   equity: 100_000,
@@ -181,7 +182,7 @@ function setup(options: {
       orders: [], protectionOrders: [confirmedStop], unsettledIntents: [], reconciliationIssues: [],
       reconciliationSummary: { openIssues: 0, severeIssues: 0, lastDetectedAt: null },
     },
-    privateWs: options.privateWs ?? { health: () => ({ configured: true, running: true, connected: true, lastMessageAt: 1_800_000_001_000, reconnects: 0 }) },
+    privateWs: options.privateWs ?? { health: () => ({ configured: true, running: true, connected: true, reconciling: false, lastError: null, lastFailureAt: null, lastMessageAt: 1_800_000_001_000, reconnects: 0 }) },
     reconciliation: options.reconciliation ?? { health: () => ({ configured: true, running: true, lastRunAt: 1_800_000_001_000 }) },
     getOutstandingRisk: options.riskLoader ?? (async () => options.risk ?? { openPositions: 0, pendingIntents: 0, unfinishedOrders: 0 }),
     market: {
@@ -612,6 +613,28 @@ describe("ExecutionCoordinator", () => {
     expect(h.paper.open).toHaveBeenCalledTimes(1);
   });
 
+  it("管理聚合保留各阶段经过脱敏的初始错误", async () => {
+    const cause = new BinanceSignedError(
+      "Binance GET /fapi/v2/positionRisk request failed with status 400 (code -1021) api-key signature=secret body=private",
+      { status: 400, code: -1021 },
+    );
+    const paper = adapter({ manage: vi.fn(async () => { throw cause; }) });
+    const h = setup({ paper });
+
+    const failure = await h.coordinator.manage().catch((error: unknown) => error);
+
+    expect(failure).toBeInstanceOf(AggregateError);
+    const aggregated = (failure as AggregateError).errors[0] as Error;
+    expect(aggregated.message).toContain("stage=POSITION_MANAGEMENT");
+    expect(aggregated.message).toContain("GET");
+    expect(aggregated.message).toContain("/fapi/v2/positionRisk");
+    expect(aggregated.message).toContain("400");
+    expect(aggregated.message).toContain("-1021");
+    for (const secret of ["api-key", "secret", "private", "signature="]) {
+      expect(aggregated.message).not.toContain(secret);
+    }
+  });
+
   it("普通管理和旧退出失败仍尝试其他持仓的衰竭保护", async () => {
     const stagnant = {
       ...position,
@@ -737,7 +760,7 @@ describe("ExecutionCoordinator", () => {
       env: { LIVE_TRADING_ENABLED: "true", BINANCE_MAINNET_API_KEY: "fake-key", BINANCE_MAINNET_API_SECRET: "fake-secret" },
       armed: true,
       preflight: { ready: true, reasons: [], checkedAt: new Date(1_799_999_900_000).toISOString() },
-      privateWs: { health: () => ({ configured: true, running: true, connected: true, lastMessageAt: 1_799_999_900_000, reconnects: 0 }) },
+      privateWs: { health: () => ({ configured: true, running: true, connected: true, reconciling: false, lastError: null, lastFailureAt: null, lastMessageAt: 1_799_999_900_000, reconnects: 0 }) },
       reconciliation: { health: () => ({ configured: true, running: false, lastRunAt: 1_799_999_900_000 }) },
       operations: { orders: [], protectionOrders: [], unsettledIntents: [], reconciliationIssues: [], reconciliationSummary: { openIssues: 0, severeIssues: 0, lastDetectedAt: null } },
     });

@@ -424,10 +424,14 @@ export const reconciliationIssues = mysqlTable("reconciliation_issues", {
   message: text("message").notNull(),
   detectedAt: timestamp("detected_at", { fsp: 3 }).notNull(),
   resolvedAt: timestamp("resolved_at", { fsp: 3 }),
+  issueKey: varchar("issue_key", { length: 64 }),
+  occurrenceCount: int("occurrence_count").notNull().default(1),
+  lastDetectedAt: timestamp("last_detected_at", { fsp: 3 }),
   createdAt: timestamp("created_at", { fsp: 3 }).notNull().defaultNow(),
   updatedAt: timestamp("updated_at", { fsp: 3 }).notNull().defaultNow().onUpdateNow(),
 }, (table) => ({
   statusSeverityIdx: index("reconciliation_status_severity_idx").on(table.status, table.severity),
+  issueKeyUnique: uniqueIndex("reconciliation_issue_key_unique").on(table.issueKey),
 }));
 
 export const exchangeRateCooldowns = mysqlTable("exchange_rate_cooldowns", {

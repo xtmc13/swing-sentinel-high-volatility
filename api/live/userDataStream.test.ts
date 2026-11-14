@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { BinanceOpenOrder, LiveOrderGateway } from "./binanceSigned";
-import { privateUserDataStreamUrl } from "./binanceSigned";
+import { BinanceSignedError, privateUserDataStreamUrl } from "./binanceSigned";
 import { InMemoryReconciliationStore, LiveEntryAdmission, ReconciliationService } from "./reconciliation";
 import {
   InMemoryLiveOrderStore,
@@ -117,10 +117,11 @@ interface HarnessOptions {
   withOrder?: boolean;
   accountMode?: typeof ACCOUNT_MODE | typeof DUAL_MODE;
   side?: "LONG" | "SHORT";
-  reconcile?: () => Promise<{ ok: boolean }>;
+  reconcile?: () => Promise<{ ok: boolean; error?: unknown }>;
   pause?: () => Promise<void>;
   reconnectDelayMs?: number;
   sleep?: (milliseconds: number) => Promise<void>;
+  now?: () => number;
   intentMetadata?: {
     signalId: string;
     strategyType: "SWING" | "MOMENTUM";
@@ -219,6 +220,7 @@ function harness(options: HarnessOptions = {}) {
     keepAliveIntervalMs: 60_000,
     reconnectDelayMs: options.reconnectDelayMs ?? 0,
     sleep: options.sleep ?? (async () => undefined),
+    now: options.now,
   });
   return { stream, sockets, calls, orders, store, client, machine };
 }
@@ -254,6 +256,71 @@ describe("private user-data lifecycle", () => {
     h.sockets[0].emit({ e: "ACCOUNT_UPDATE", E: 1_800_000_000_000, T: 1_800_000_000_000, a: { B: [{ a: "USDT" }], P: [] } });
     await new Promise((resolve) => setImmediate(resolve));
     expect(h.stream.health().lastMessageAt).toBe(1_800_000_000_000);
+  });
+
+  it("exposes sanitized reconciliation failure health before connecting after a clean round", async () => {
+    const admission = new LiveEntryAdmission(true);
+    let attempts = 0;
+    let now = 1_000;
+    let inFlightHealth: ReturnType<UserDataStream["health"]> | undefined;
+    let markRetrySleep!: () => void;
+    const retrySleeping = new Promise<void>((resolve) => { markRetrySleep = resolve; });
+    let releaseRetry!: () => void;
+    const retryGate = new Promise<void>((resolve) => { releaseRetry = resolve; });
+    const cause = new BinanceSignedError(
+      "Binance GET /fapi/v2/account request failed with status 400 (code -1021) secret-key signature=secret-signature ?symbol=SECRET",
+      { status: 400, code: -1021 },
+    );
+    const h = harness({
+      withOrder: false,
+      pause: () => admission.suspend(),
+      now: () => now,
+      reconcile: async () => {
+        attempts += 1;
+        if (attempts === 1) {
+          inFlightHealth = h.stream.health();
+          return { ok: false, error: cause };
+        }
+        return { ok: true };
+      },
+      sleep: async () => {
+        markRetrySleep();
+        await retryGate;
+      },
+    });
+    running.push(h.stream);
+
+    const starting = h.stream.start();
+    await retrySleeping;
+    expect(inFlightHealth).toMatchObject({ running: true, connected: false, reconciling: true });
+    expect(h.stream.health()).toMatchObject({
+      running: true,
+      connected: false,
+      reconciling: false,
+      lastFailureAt: 1_000,
+    });
+    expect(h.stream.health().lastError).toContain("stage=PRIVATE_WS_RECONCILIATION");
+    expect(h.stream.health().lastError).toContain("GET");
+    expect(h.stream.health().lastError).toContain("/fapi/v2/account");
+    expect(h.stream.health().lastError).toContain("400");
+    expect(h.stream.health().lastError).toContain("-1021");
+    expect(JSON.stringify(h.stream.health())).not.toContain("secret-key");
+    expect(JSON.stringify(h.stream.health())).not.toContain("secret-signature");
+    expect(JSON.stringify(h.stream.health())).not.toContain("SECRET");
+    expect(admission.allowed).toBe(false);
+    expect(await h.store.listIssues()).toHaveLength(1);
+
+    now = 2_000;
+    releaseRetry();
+    await starting;
+
+    expect(h.stream.health()).toMatchObject({
+      running: true,
+      connected: true,
+      reconciling: false,
+      lastFailureAt: 1_000,
+    });
+    expect(attempts).toBe(2);
   });
 
   it("lets reconciliation own and resume admission after a non-owning stream suspension", async () => {

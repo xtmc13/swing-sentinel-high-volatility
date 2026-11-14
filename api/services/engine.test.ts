@@ -20,6 +20,7 @@ import {
   type EngineRiskData,
   type TradingEngineDependencies,
 } from "./engine";
+import { BinanceSignedError } from "../live/binanceSigned";
 
 const START = 1_800_000_000_000;
 const validQuality: MarketQuality = {
@@ -1409,6 +1410,41 @@ describe("三态引擎编排", () => {
     positions = [];
     await h.engine.refreshMarkets();
     expect(h.monitoredSymbols.at(-1)).toEqual(["BTCUSDT", "SOLUSDT"]);
+  });
+
+  it("logs and reports every sanitized position-management aggregate cause", async () => {
+    const { log } = await import("../lib/logger");
+    const errorLog = vi.spyOn(log, "error").mockImplementation(() => undefined);
+    const cause = new BinanceSignedError(
+      "Binance GET /fapi/v2/account request failed with status 400 (code -1021) api-key signature=secret body=private",
+      { status: 400, code: -1021 },
+    );
+    const h = harness({
+      dependencies: {
+        manageOpenPositions: async () => {
+          throw new AggregateError([cause], "one stage failed with api-key");
+        },
+      },
+    });
+
+    try {
+      await h.engine.tick();
+
+      const logs = JSON.stringify(errorLog.mock.calls);
+      const events = JSON.stringify(h.events);
+      expect(logs).toContain("stage=POSITION_MANAGEMENT");
+      expect(logs).toContain("/fapi/v2/account");
+      expect(logs).toContain("400");
+      expect(logs).toContain("-1021");
+      expect(events).toContain("stage=POSITION_MANAGEMENT");
+      expect(events).toContain("/fapi/v2/account");
+      for (const secret of ["api-key", "secret", "private", "signature="]) {
+        expect(logs).not.toContain(secret);
+        expect(events).not.toContain(secret);
+      }
+    } finally {
+      errorLog.mockRestore();
+    }
   });
 
   it("backs off failed universe refreshes and throttles repeated tick error logs", async () => {

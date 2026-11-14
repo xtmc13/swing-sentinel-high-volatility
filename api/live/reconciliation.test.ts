@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { BinanceSignedError } from "./binanceSigned";
 import type { BinanceAccountResponse, BinanceOpenOrder, BinancePositionRisk } from "./binanceSigned";
 import {
   InMemoryReconciliationStore,
@@ -105,6 +106,8 @@ interface HarnessOptions {
   accountModeReaders?: "available" | "missing" | "incomplete";
   currentDualSide?: boolean;
   currentMultiAssets?: boolean;
+  accountModeUnavailable?: () => boolean;
+  now?: () => number;
 }
 
 async function harness(options: HarnessOptions = {}) {
@@ -127,12 +130,16 @@ async function harness(options: HarnessOptions = {}) {
       && local.status !== "SUBMITTING" && local.status !== "UNKNOWN" && local.status !== "RECONCILING")
       .map((local, index) => remoteOrder(local, String(index + 1))),
     ...(options.accountModeReaders === "missing" ? {} : {
-      positionSide: async () => options.accountModeReaders === "incomplete"
-        ? {} as { dualSidePosition: boolean }
-        : { dualSidePosition: options.currentDualSide ?? accountMode?.dualSide ?? false },
-      multiAssetsMargin: async () => ({
-        multiAssetsMargin: options.currentMultiAssets ?? accountMode?.multiAssets ?? false,
-      }),
+      positionSide: async () => {
+        if (options.accountModeUnavailable?.()) throw new Error("mode read unavailable");
+        return options.accountModeReaders === "incomplete"
+          ? {} as { dualSidePosition: boolean }
+          : { dualSidePosition: options.currentDualSide ?? accountMode?.dualSide ?? false };
+      },
+      multiAssetsMargin: async () => {
+        if (options.accountModeUnavailable?.()) throw new Error("mode read unavailable");
+        return { multiAssetsMargin: options.currentMultiAssets ?? accountMode?.multiAssets ?? false };
+      },
     }),
   };
   const service = new ReconciliationService({
@@ -169,7 +176,7 @@ async function harness(options: HarnessOptions = {}) {
         discard: async () => undefined,
       };
     },
-    now: () => 5_000,
+    now: options.now ?? (() => 5_000),
   });
   return { service, orders, store, calls, recovered, localOrders };
 }
@@ -258,7 +265,195 @@ describe("startup reconciliation", () => {
     expect((await h.store.listIssues())[0]?.category).toBe("REST_RECONCILIATION");
   });
 
-  it("resolves recovered transport issues without clearing unrelated position or order findings", async () => {
+  it("preserves only sanitized initiating REST diagnostics in results and issues", async () => {
+    const cause = new BinanceSignedError(
+      "Binance GET /fapi/v2/account request failed with status 400 (code -1021) api-key api-secret signature=secret body=secret-body",
+      { status: 400, code: -1021 },
+    );
+    const h = await harness();
+    h.service = new ReconciliationService({
+      client: {
+        account: async () => { throw cause; },
+        positionRisk: async () => [],
+        openOrders: async () => [],
+        positionSide: async () => ({ dualSidePosition: false }),
+        multiAssetsMargin: async () => ({ multiAssetsMargin: false }),
+      },
+      orders: h.orders,
+      store: h.store,
+      accountMode: ONE_WAY_MODE,
+      recovery: { recover: async () => { throw new Error("unexpected"); } },
+      accounting: { synchronize: async () => undefined },
+      pauseNewEntries: async () => null,
+    });
+
+    const result = await h.service.reconcile();
+    const persisted = (await h.store.listIssues())[0];
+
+    expect(result.ok).toBe(false);
+    expect(result.error).toContain("stage=REST_RECONCILIATION");
+    expect(result.error).toContain("GET");
+    expect(result.error).toContain("/fapi/v2/account");
+    expect(result.error).toContain("400");
+    expect(result.error).toContain("-1021");
+    expect(persisted?.message).toContain(result.error);
+    for (const secret of ["api-key", "api-secret", "secret", "secret-body", "signature="]) {
+      expect(JSON.stringify({ result, persisted })).not.toContain(secret);
+    }
+  });
+
+  it("upserts repeated identical failing rounds with occurrence and last-detection metadata", async () => {
+    let now = 1_000;
+    const h = await harness({ restError: true, now: () => now });
+
+    await h.service.reconcile();
+    now = 2_000;
+    await h.service.reconcile();
+    now = 3_000;
+    await h.service.reconcile();
+
+    expect(await h.store.listIssues()).toHaveLength(1);
+    expect((await h.store.listIssues())[0]).toMatchObject({
+      category: "REST_RECONCILIATION",
+      status: "OPEN",
+      occurrenceCount: 3,
+      detectedAt: 1_000,
+      lastDetectedAt: 3_000,
+    });
+  });
+
+  it("resolves a repeated transport issue after a later clean round", async () => {
+    let failing = true;
+    let now = 1_000;
+    const h = await harness({ now: () => now });
+    h.service = new ReconciliationService({
+      client: {
+        account: async () => {
+          if (failing) throw new Error("offline");
+          return account();
+        },
+        positionRisk: async () => [],
+        openOrders: async () => [],
+        positionSide: async () => ({ dualSidePosition: false }),
+        multiAssetsMargin: async () => ({ multiAssetsMargin: false }),
+      },
+      orders: h.orders,
+      store: h.store,
+      accountMode: ONE_WAY_MODE,
+      recovery: { recover: async () => { throw new Error("unexpected"); } },
+      accounting: { synchronize: async () => undefined },
+      pauseNewEntries: async () => null,
+      now: () => now,
+    });
+
+    await h.service.reconcile();
+    failing = false;
+    now = 2_000;
+    expect((await h.service.reconcile()).ok).toBe(true);
+
+    expect(await h.store.listIssues()).toHaveLength(1);
+    expect((await h.store.listIssues())[0]).toMatchObject({
+      category: "REST_RECONCILIATION",
+      status: "RESOLVED",
+      occurrenceCount: 1,
+      resolvedAt: 2_000,
+    });
+  });
+
+  it("resolves transport after a clean REST round while an unrelated current mismatch remains", async () => {
+    let failing = true;
+    const manual = remoteOrder(order("NEW", "9"), "9");
+    manual.clientOrderId = "manual-order";
+    const h = await harness({ remoteOrders: [manual] });
+    h.service = new ReconciliationService({
+      client: {
+        account: async () => {
+          if (failing) throw new Error("offline");
+          return account();
+        },
+        positionRisk: async () => [],
+        openOrders: async () => [manual],
+        positionSide: async () => ({ dualSidePosition: false }),
+        multiAssetsMargin: async () => ({ multiAssetsMargin: false }),
+      },
+      orders: h.orders,
+      store: h.store,
+      accountMode: ONE_WAY_MODE,
+      recovery: { recover: async () => { throw new Error("unexpected"); } },
+      accounting: { synchronize: async () => undefined },
+      pauseNewEntries: async () => null,
+    });
+
+    await h.service.reconcile();
+    failing = false;
+    expect((await h.service.reconcile()).ok).toBe(false);
+
+    expect(await h.store.listIssues()).toEqual(expect.arrayContaining([
+      expect.objectContaining({ category: "REST_RECONCILIATION", status: "RESOLVED" }),
+      expect.objectContaining({ category: "UNKNOWN_MANUAL_ORDER", status: "OPEN" }),
+    ]));
+  });
+
+  it("keeps a genuine mismatch blocking and deduplicates it across authoritative rounds", async () => {
+    const manual = remoteOrder(order("NEW", "9"), "9");
+    manual.clientOrderId = "manual-order";
+    const h = await harness({ remoteOrders: [manual] });
+
+    expect((await h.service.reconcile()).ok).toBe(false);
+    expect((await h.service.reconcile()).ok).toBe(false);
+
+    expect(h.calls).not.toContain("allow");
+    expect(await h.store.listIssues()).toHaveLength(1);
+    expect((await h.store.listIssues())[0]).toMatchObject({
+      category: "UNKNOWN_MANUAL_ORDER", status: "OPEN", occurrenceCount: 2,
+    });
+  });
+
+  it("does not resolve a genuine mismatch during a later failed REST round", async () => {
+    const manual = remoteOrder(order("NEW", "9"), "9");
+    manual.clientOrderId = "manual-order";
+    let failing = false;
+    const h = await harness({ remoteOrders: [manual] });
+    h.service = new ReconciliationService({
+      client: {
+        account: async () => {
+          if (failing) throw new Error("offline");
+          return account();
+        },
+        positionRisk: async () => [],
+        openOrders: async () => [manual],
+        positionSide: async () => ({ dualSidePosition: false }),
+        multiAssetsMargin: async () => ({ multiAssetsMargin: false }),
+      },
+      orders: h.orders,
+      store: h.store,
+      accountMode: ONE_WAY_MODE,
+      recovery: { recover: async () => { throw new Error("unexpected"); } },
+      accounting: { synchronize: async () => undefined },
+      pauseNewEntries: async () => null,
+    });
+
+    await h.service.reconcile();
+    failing = true;
+    await h.service.reconcile();
+
+    expect((await h.store.listIssues()).find((issue) => issue.category === "UNKNOWN_MANUAL_ORDER"))
+      .toMatchObject({ status: "OPEN", occurrenceCount: 1 });
+  });
+
+  it("keeps distinct local identities in separate active issues", async () => {
+    const first = remoteOrder(order("NEW", "8"), "8");
+    const second = remoteOrder(order("NEW", "9"), "9");
+    first.clientOrderId = "manual-first";
+    second.clientOrderId = "manual-second";
+    const h = await harness({ remoteOrders: [first, second] });
+
+    await h.service.reconcile();
+
+    expect(await h.store.listIssues()).toHaveLength(2);
+  });
+
+  it("resolves historical findings whose conditions are absent from an authoritative round", async () => {
     const h = await harness();
     await h.store.recordIssue({
       category: "REST_RECONCILIATION", severity: "CRITICAL", symbol: null,
@@ -274,7 +469,7 @@ describe("startup reconciliation", () => {
     expect(result.ok).toBe(true);
     expect(await h.store.listIssues()).toEqual(expect.arrayContaining([
       expect.objectContaining({ category: "REST_RECONCILIATION", status: "RESOLVED" }),
-      expect.objectContaining({ category: "UNKNOWN_MANUAL_ORDER", status: "OPEN" }),
+      expect.objectContaining({ category: "UNKNOWN_MANUAL_ORDER", status: "RESOLVED" }),
     ]));
   });
 
@@ -845,6 +1040,33 @@ describe("account compatibility reconciliation", () => {
     expect(result.ok).toBe(false);
     expect(h.calls).not.toContain("allow");
     expect((await h.store.listIssues()).some((issue) => issue.category === "ACCOUNT_MODE_MISMATCH")).toBe(true);
+  });
+
+  it("clears an unavailable-read mode finding after valid current mode matches startup", async () => {
+    let unavailable = true;
+    const h = await harness({ accountModeUnavailable: () => unavailable });
+
+    expect((await h.service.reconcile()).ok).toBe(false);
+    unavailable = false;
+    expect((await h.service.reconcile()).ok).toBe(true);
+
+    expect(await h.store.listIssues()).toHaveLength(1);
+    expect((await h.store.listIssues())[0]).toMatchObject({
+      category: "ACCOUNT_MODE_MISMATCH", status: "RESOLVED", occurrenceCount: 1,
+    });
+  });
+
+  it("keeps a genuine current account-mode mismatch open on every authoritative round", async () => {
+    const h = await harness({ currentDualSide: true });
+
+    expect((await h.service.reconcile()).ok).toBe(false);
+    expect((await h.service.reconcile()).ok).toBe(false);
+
+    expect(await h.store.listIssues()).toHaveLength(1);
+    expect((await h.store.listIssues())[0]).toMatchObject({
+      category: "ACCOUNT_MODE_MISMATCH", status: "OPEN", occurrenceCount: 2,
+    });
+    expect(h.calls).not.toContain("allow");
   });
 
   it("rejects an active order whose fingerprint is undefined", async () => {

@@ -707,7 +707,7 @@ describe("mainnet live execution adapter", () => {
         reconciliationSummary: { openIssues: 0, severeIssues: 0, lastDetectedAt: null },
       }),
       getOutstandingRisk: async () => ({ openPositions: 0, pendingIntents: 0, unfinishedOrders: 0 }),
-      privateWs: { health: () => ({ configured: true, running: true, connected: true, lastMessageAt: Date.now(), reconnects: 0 }) },
+      privateWs: { health: () => ({ configured: true, running: true, connected: true, reconciling: false, lastError: null, lastFailureAt: null, lastMessageAt: Date.now(), reconnects: 0 }) },
       reconciliation: { health: () => ({ configured: true, running: true, lastRunAt: Date.now() }) },
       env: { LIVE_TRADING_ENABLED: "true", BINANCE_MAINNET_API_KEY: "fake-key", BINANCE_MAINNET_API_SECRET: "fake-secret" },
       market: { dataSource: "MAINNET" },

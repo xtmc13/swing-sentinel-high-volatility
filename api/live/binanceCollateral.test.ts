@@ -57,6 +57,32 @@ describe("Binance multi-asset cross collateral reader", () => {
     expect(client.premiumIndex).toHaveBeenCalledWith("BTCUSDT");
   });
 
+  it("skips collateralRate and mark-price endpoints for USDT-only collateral", async () => {
+    const client = clientWith([
+      { asset: "USDT", walletBalance: "600", availableBalance: "600", crossWalletBalance: "600" },
+    ], [], {});
+    const read = createBinanceCrossCollateralReader(client, () => NOW);
+
+    await expect(read(NOW - 1000)).resolves.toEqual({
+      crossWalletBalance: "600",
+      haircut: "1",
+      observedAt: NOW,
+    });
+    expect(client.collateralRate).not.toHaveBeenCalled();
+    expect(client.premiumIndex).not.toHaveBeenCalled();
+  });
+
+  it("keeps non-USDT collateral blocked when the authoritative rate endpoint is unsupported", async () => {
+    const client = clientWith([
+      { asset: "USDT", walletBalance: "600", availableBalance: "600", crossWalletBalance: "600" },
+      { asset: "BNB", walletBalance: "1", availableBalance: "1", crossWalletBalance: "1" },
+    ], [], { BNBUSDT: "400" });
+    client.collateralRate = vi.fn(async () => { throw new Error("404 unsupported collateralRate"); });
+    const read = createBinanceCrossCollateralReader(client, () => NOW);
+
+    await expect(read(NOW - 1000)).rejects.toThrow("404 unsupported collateralRate");
+  });
+
   it("fails closed for unpriced collateral instead of inventing a haircut", async () => {
     const client = clientWith([
       { asset: "USDT", walletBalance: "600", availableBalance: "600", crossWalletBalance: "600" },

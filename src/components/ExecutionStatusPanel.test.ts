@@ -17,7 +17,7 @@ function status(executionMode: "PAPER" | "LIVE_MAINNET"): ExecutionStatus {
     momentum: { enabled: false, healthy: false, lastFrameAt: null, reason: "动量检测已关闭" },
     outstanding: { openPositions: 0, pendingIntents: 0, unfinishedOrders: 0 },
     reconciliation: { configured: false, running: false, healthy: false, openIssues: 0, severeIssues: 0, lastRunAt: null, lastDetectedAt: null },
-    privateWs: { configured: false, running: false, connected: false, lastMessageAt: null, reconnects: 0 },
+    privateWs: { configured: false, running: false, connected: false, reconciling: false, lastError: null, lastFailureAt: null, lastMessageAt: null, reconnects: 0 },
     missingProtections: [],
   };
 }

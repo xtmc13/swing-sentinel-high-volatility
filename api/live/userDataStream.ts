@@ -1,6 +1,7 @@
 import type { PrivateWsHealth } from "@contracts/trading";
 import { privateUserDataStreamUrl, type BinanceAccountResponse } from "./binanceSigned";
 import { compareDecimals, decimal } from "./decimal";
+import { sanitizedErrorMessage } from "./errorDiagnostics";
 import { type ReconciliationIssueCategory, type ReconciliationStore } from "./reconciliation";
 import type {
   LiveFill,
@@ -34,7 +35,7 @@ interface UserDataStreamOptions {
   store: ReconciliationStore;
   seedFor: (order: LiveOrder) => Promise<LivePositionSeed>;
   loadIntentMetadata: (order: LiveOrder) => Promise<Pick<LivePositionSeed, "signalId" | "strategyType" | "breakoutPrice">>;
-  reconcile: () => Promise<{ ok: boolean }>;
+  reconcile: () => Promise<{ ok: boolean; error?: unknown }>;
   pauseNewEntries: () => Promise<void>;
   keepAliveIntervalMs?: number;
   reconnectDelayMs?: number;
@@ -100,6 +101,8 @@ export class UserDataStream {
   private generation = 0;
   private running = false;
   private lastMessageAt: number | null = null;
+  private lastError: string | null = null;
+  private lastFailureAt: number | null = null;
   private reconnects = 0;
   private readonly keepAliveIntervalMs: number;
   private readonly reconnectDelayMs: number;
@@ -120,6 +123,9 @@ export class UserDataStream {
       configured: true,
       running: this.running,
       connected: this.running && this.attempt?.socket != null && !this.attempt.reconciling,
+      reconciling: this.attempt?.reconciling ?? false,
+      lastError: this.lastError,
+      lastFailureAt: this.lastFailureAt,
       lastMessageAt: this.lastMessageAt,
       reconnects: this.reconnects,
     };
@@ -190,9 +196,15 @@ export class UserDataStream {
         return;
       } catch (error) {
         if (!this.isCurrent(generation)) return;
+        const diagnostic = this.noteFailure(error, "PRIVATE_WS_RECONCILIATION");
         this.discardAttempt();
         if (!retryErrors && !(error instanceof ReconciliationNotReady)) throw error;
-        await this.recordIssue("REST_RECONCILIATION", null, "私有流连接或 REST 对账未就绪，保持冻结并重试");
+        await this.recordIssue(
+          "REST_RECONCILIATION",
+          null,
+          `私有流连接或 REST 对账未就绪，保持冻结并重试 (${diagnostic})`,
+          diagnostic,
+        );
         const delay = Math.min(this.reconnectDelayMs * 2 ** Math.min(failures, 5), 30_000);
         failures += 1;
         await this.sleep(delay);
@@ -223,7 +235,12 @@ export class UserDataStream {
     if (!this.isCurrentAttempt(attempt)) return;
     const result = await this.options.reconcile();
     if (!this.isCurrentAttempt(attempt)) return;
-    if (!result.ok) throw new ReconciliationNotReady("REST reconciliation is not ready");
+    if (!result.ok) {
+      const diagnostic = typeof result.error === "string" ? result.error
+        : result.error === undefined ? "stage=PRIVATE_WS_RECONCILIATION"
+          : sanitizedErrorMessage(result.error, "PRIVATE_WS_RECONCILIATION");
+      throw new ReconciliationNotReady(diagnostic);
+    }
     if (this.keepAliveTimer) clearInterval(this.keepAliveTimer);
     this.keepAliveTimer = setInterval(() => { void this.keepAlive(); }, this.keepAliveIntervalMs);
     attempt.reconciling = false;
@@ -235,10 +252,11 @@ export class UserDataStream {
   private enqueue(data: unknown, attempt: StreamAttempt): void {
     this.eventTail = this.eventTail.then(async () => {
       if (this.isCurrentAttempt(attempt)) await this.handle(data);
-    }).catch(async () => {
+    }).catch(async (error) => {
       if (!this.isCurrentAttempt(attempt)) return;
+      const diagnostic = this.noteFailure(error, "PRIVATE_WS_EVENT");
       await this.options.pauseNewEntries();
-      await this.recordIssue("USER_DATA_EVENT", null, "私有事件无效或处理失败，冻结并重新对账");
+      await this.recordIssue("USER_DATA_EVENT", null, `私有事件无效或处理失败，冻结并重新对账 (${diagnostic})`, diagnostic);
       await this.reconnect();
     });
   }
@@ -350,7 +368,18 @@ export class UserDataStream {
     }
   }
 
-  private recordIssue(category: ReconciliationIssueCategory, symbol: string | null, message: string): Promise<unknown> {
+  private noteFailure(error: unknown, stage: string): string {
+    this.lastError = sanitizedErrorMessage(error, stage);
+    this.lastFailureAt = this.now();
+    return this.lastError;
+  }
+
+  private recordIssue(
+    category: ReconciliationIssueCategory,
+    symbol: string | null,
+    message: string,
+    mismatchKind?: string,
+  ): Promise<unknown> {
     return this.options.store.recordIssue({
       category,
       severity: "CRITICAL",
@@ -359,6 +388,8 @@ export class UserDataStream {
       actualValue: null,
       message,
       detectedAt: this.now(),
+      localIdentity: category === "REST_RECONCILIATION" ? "private-user-stream" : null,
+      mismatchKind: mismatchKind ?? category,
     });
   }
 }

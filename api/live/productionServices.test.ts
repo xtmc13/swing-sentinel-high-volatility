@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { DEFAULT_SETTINGS, type Opportunity } from "@contracts/trading";
 import { liveControls, liveIntents, livePositions, tradingSettings, volatilityStates } from "@db/schema";
+import { BinanceSignedError } from "./binanceSigned";
 import type { BinanceOpenOrder, BinanceSignedClient, PlaceOrderRequest } from "./binanceSigned";
 import type { LiveDatabase } from "./livePersistence";
 import { InMemoryLiveOrderStore } from "./orderStateMachine";
@@ -148,6 +149,81 @@ describe("production service composition with fake exchange", () => {
     expect(socket.closed).toBe(true);
     expect(services.reconciliation.health().running).toBe(false);
     expect(placeOrder).not.toHaveBeenCalled();
+  });
+
+  it("keeps sanitized initiating diagnostics in preflight failures", async () => {
+    const { client } = fakeClient(() => 1_800_000_000_000);
+    const cause = new BinanceSignedError(
+      "Binance GET /fapi/v2/account request failed with status 400 (code -1021) fake-key fake-secret signature=signed-query body=private-body",
+      { status: 400, code: -1021 },
+    );
+    vi.spyOn(client, "account").mockRejectedValue(cause);
+    const services = createBinanceProductionLiveServices({
+      env: {
+        LIVE_TRADING_ENABLED: "true",
+        BINANCE_MAINNET_API_KEY: "fake-key",
+        BINANCE_MAINNET_API_SECRET: "fake-secret",
+        BINANCE_MAINNET_ALLOWED_SYMBOLS: "BTCUSDT",
+      },
+      db: {} as LiveDatabase,
+      getSettings: async () => ({ ...DEFAULT_SETTINGS, executionMode: "LIVE_MAINNET", leverageMode: "FIXED", fixedLeverage: 2 }),
+      client,
+      orderStore: new InMemoryLiveOrderStore(),
+      reconciliationStore: new InMemoryReconciliationStore(),
+      accountingStore: new InMemoryAccountingStore(),
+      dailyRisk: { evaluate: async (_dayKey, equity) => ({ dayStartEquity: equity, dailyLocked: false }) },
+      accountMode: ACCOUNT_MODE,
+    });
+
+    const result = await services.preflight();
+
+    expect(result.ready).toBe(false);
+    expect(result.reasons.join(" ")).toContain("stage=PREFLIGHT");
+    expect(result.reasons.join(" ")).toContain("GET");
+    expect(result.reasons.join(" ")).toContain("/fapi/v2/account");
+    expect(result.reasons.join(" ")).toContain("400");
+    expect(result.reasons.join(" ")).toContain("-1021");
+    for (const secret of ["fake-key", "fake-secret", "signed-query", "private-body", "signature="]) {
+      expect(result.reasons.join(" ")).not.toContain(secret);
+    }
+  });
+
+  it("sanitizes private-WS startup failure logs", async () => {
+    const { log } = await import("../lib/logger");
+    const errorLog = vi.spyOn(log, "error").mockImplementation(() => undefined);
+    const { client } = fakeClient(() => 1_800_000_000_000);
+    vi.spyOn(client, "createListenKey").mockRejectedValue(
+      new Error("fake-key fake-secret signature=signed-query body=private-body"),
+    );
+    const services = createBinanceProductionLiveServices({
+      env: {
+        LIVE_TRADING_ENABLED: "true",
+        BINANCE_MAINNET_API_KEY: "fake-key",
+        BINANCE_MAINNET_API_SECRET: "fake-secret",
+        BINANCE_MAINNET_ALLOWED_SYMBOLS: "BTCUSDT",
+      },
+      db: {} as LiveDatabase,
+      getSettings: async () => ({ ...DEFAULT_SETTINGS, executionMode: "LIVE_MAINNET", leverageMode: "FIXED", fixedLeverage: 2 }),
+      client,
+      orderStore: new InMemoryLiveOrderStore(),
+      reconciliationStore: new InMemoryReconciliationStore(),
+      accountingStore: new InMemoryAccountingStore(),
+      dailyRisk: { evaluate: async (_dayKey, equity) => ({ dayStartEquity: equity, dailyLocked: false }) },
+      accountMode: ACCOUNT_MODE,
+    });
+
+    try {
+      await expect(services.start()).rejects.toThrow();
+      await vi.waitFor(() => expect(errorLog).toHaveBeenCalled());
+      const logs = JSON.stringify(errorLog.mock.calls);
+      expect(logs).toContain("stage=PRIVATE_WS_RECONCILIATION");
+      for (const secret of ["fake-key", "fake-secret", "signed-query", "private-body", "signature="]) {
+        expect(logs).not.toContain(secret);
+      }
+    } finally {
+      await services.stop();
+      errorLog.mockRestore();
+    }
   });
 
   it("keeps an idle but connected private WS eligible while heartbeat and REST reconciliation stay healthy", async () => {

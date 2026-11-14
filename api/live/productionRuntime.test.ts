@@ -30,7 +30,7 @@ function services(): ProductionLiveServices {
     start: async () => undefined,
     stop: async () => undefined,
     preflight: async () => ({ ready: true, reasons: [], checkedAt: new Date(1_800_000_000_000).toISOString() }),
-    privateWs: { health: () => ({ configured: true, running: true, connected: true, lastMessageAt: 1_800_000_000_000, reconnects: 0 }) },
+    privateWs: { health: () => ({ configured: true, running: true, connected: true, reconciling: false, lastError: null, lastFailureAt: null, lastMessageAt: 1_800_000_000_000, reconnects: 0 }) },
     reconciliation: { health: () => ({ configured: true, running: true, lastRunAt: 1_800_000_000_000 }) },
   };
 }

@@ -24,6 +24,7 @@ import { getVolatilityState, saveVolatilityState } from "../queries/volatility";
 import { getDb } from "../queries/connection";
 import { equitySnapshots } from "@db/schema";
 import { log } from "../lib/logger";
+import { sanitizedErrorMessage } from "../live/errorDiagnostics";
 import {
   MarketMonitor,
   type MonitorMetrics,
@@ -727,8 +728,14 @@ export class TradingEngine {
         try {
           await this.deps.manageOpenPositions();
         } catch (error) {
-          log.error("position management failed", { error: String(error) });
-          await this.report("ERROR", "持仓管理异常", error instanceof Error ? error.message : String(error));
+          const nested = typeof error === "object" && error !== null && "errors" in error
+            ? (error as { errors: unknown }).errors : null;
+          const causes = Array.isArray(nested) ? nested : [error];
+          const diagnostics = causes.map((cause) => sanitizedErrorMessage(cause, "POSITION_MANAGEMENT"));
+          for (const diagnostic of diagnostics) {
+            log.error("position management stage failed", { error: diagnostic });
+          }
+          await this.report("ERROR", "持仓管理异常", diagnostics.join("; "));
         }
       }
 

@@ -55,6 +55,9 @@ export interface PrivateWsHealth {
   configured: boolean;
   running: boolean;
   connected: boolean;
+  reconciling: boolean;
+  lastError: string | null;
+  lastFailureAt: number | null;
   lastMessageAt: number | null;
   reconnects: number;
 }

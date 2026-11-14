@@ -134,6 +134,13 @@
       "when": 1793966851000,
       "tag": "0018_realtime_candles",
       "breakpoints": true
+    },
+    {
+      "idx": 19,
+      "version": "5",
+      "when": 1794615000000,
+      "tag": "0019_reconciliation_issue_convergence",
+      "breakpoints": true
     }
   ]
 }

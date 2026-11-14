@@ -1,5 +1,5 @@
-import { asc } from "drizzle-orm";
-import { liveLedgerEntries } from "@db/schema";
+import { asc, eq, sql } from "drizzle-orm";
+import { liveAccountingCursors, liveLedgerEntries } from "@db/schema";
 import type {
   BinanceIncome,
   BinanceUserTrade,
@@ -43,10 +43,18 @@ export type NewLiveLedgerEntry = Omit<LiveLedgerEntry, "id">;
 export interface LiveAccountingStore {
   recordLedgerEntry(entry: NewLiveLedgerEntry): Promise<boolean>;
   listLedgerEntries(): Promise<LiveLedgerEntry[]>;
+  getCursor(scope: string): Promise<string | null>;
+  advanceCursor(scope: string, cursor: string): Promise<void>;
+}
+
+function validCursor(cursor: string): string {
+  if (!/^\d+$/.test(cursor)) throw new Error("Accounting cursor must be a non-negative integer");
+  return cursor;
 }
 
 export class InMemoryAccountingStore implements LiveAccountingStore {
   private readonly entries = new Map<string, LiveLedgerEntry>();
+  private readonly cursors = new Map<string, string>();
 
   async recordLedgerEntry(entry: NewLiveLedgerEntry): Promise<boolean> {
     if (this.entries.has(entry.exchangeTransactionId)) return false;
@@ -56,6 +64,16 @@ export class InMemoryAccountingStore implements LiveAccountingStore {
 
   async listLedgerEntries(): Promise<LiveLedgerEntry[]> {
     return [...this.entries.values()].map((entry) => ({ ...entry }));
+  }
+
+  async getCursor(scope: string): Promise<string | null> {
+    return this.cursors.get(scope) ?? null;
+  }
+
+  async advanceCursor(scope: string, cursor: string): Promise<void> {
+    validCursor(cursor);
+    const current = this.cursors.get(scope);
+    if (current === undefined || BigInt(cursor) > BigInt(current)) this.cursors.set(scope, cursor);
   }
 }
 
@@ -102,6 +120,21 @@ export class DrizzleAccountingStore implements LiveAccountingStore {
       amount: row.amount,
       occurredAt: row.occurredAt.getTime(),
     }));
+  }
+
+  async getCursor(scope: string): Promise<string | null> {
+    const rows = await this.db.select({ cursor: liveAccountingCursors.cursor })
+      .from(liveAccountingCursors).where(eq(liveAccountingCursors.scope, scope)).limit(1);
+    return rows[0]?.cursor ?? null;
+  }
+
+  async advanceCursor(scope: string, cursor: string): Promise<void> {
+    validCursor(cursor);
+    await this.db.insert(liveAccountingCursors).values({ scope, cursor }).onDuplicateKeyUpdate({
+      set: {
+        cursor: sql`GREATEST(CAST(${liveAccountingCursors.cursor} AS UNSIGNED), CAST(${cursor} AS UNSIGNED))`,
+      },
+    });
   }
 }
 
@@ -206,7 +239,7 @@ export async function syncIncome(
   store: LiveAccountingStore,
   params: IncomeParams = {},
   limit = 1_000,
-): Promise<{ fetched: number; inserted: number }> {
+): Promise<{ fetched: number; inserted: number; latestTime: number | null }> {
   const records = await fetchAllIncome(client, params, limit);
   let inserted = 0;
   for (const record of records) {
@@ -220,7 +253,10 @@ export async function syncIncome(
       occurredAt: record.time,
     })) inserted += 1;
   }
-  return { fetched: records.length, inserted };
+  const latestTime = records.reduce<number | null>(
+    (latest, record) => latest === null || record.time > latest ? record.time : latest, null,
+  );
+  return { fetched: records.length, inserted, latestTime };
 }
 
 export async function syncUserTrades(
@@ -228,7 +264,7 @@ export async function syncUserTrades(
   store: LiveAccountingStore,
   params: UserTradesParams,
   limit = 1_000,
-): Promise<{ fetched: number; inserted: number }> {
+): Promise<{ fetched: number; inserted: number; latestTradeId: number | null }> {
   const records = await fetchAllUserTrades(client, params, limit);
   let inserted = 0;
   for (const record of records) {
@@ -254,7 +290,10 @@ export async function syncUserTrades(
       if (await store.recordLedgerEntry(entry)) inserted += 1;
     }
   }
-  return { fetched: records.length, inserted };
+  const latestTradeId = records.reduce<number | null>(
+    (latest, record) => latest === null || record.id > latest ? record.id : latest, null,
+  );
+  return { fetched: records.length, inserted, latestTradeId };
 }
 
 export interface LiveAccountingSynchronizerOptions {
@@ -263,6 +302,12 @@ export interface LiveAccountingSynchronizerOptions {
   incomeParams: IncomeParams;
   symbols: string[];
   limit?: number;
+}
+
+function cursorNumber(cursor: string): number {
+  const value = Number(validCursor(cursor));
+  if (!Number.isSafeInteger(value)) throw new Error("Accounting cursor exceeds the supported integer range");
+  return value;
 }
 
 export class LiveAccountingSynchronizer {
@@ -274,13 +319,25 @@ export class LiveAccountingSynchronizer {
 
   async synchronize(): Promise<void> {
     const { client, store, incomeParams, symbols, limit } = this.options;
-    await syncIncome(client, store, incomeParams, limit);
+    const incomeCursor = await store.getCursor("INCOME");
+    const income = await syncIncome(client, store, incomeCursor === null ? incomeParams : {
+      ...incomeParams,
+      startTime: Math.max(cursorNumber(incomeCursor), incomeParams.startTime ?? 0),
+    }, limit);
+    if (income.latestTime !== null) await store.advanceCursor("INCOME", String(income.latestTime));
     for (const symbol of new Set(symbols)) {
-      await syncUserTrades(client, store, {
+      const scope = `USER_TRADES:${symbol}`;
+      const cursor = await store.getCursor(scope);
+      const fromId = cursor === null ? undefined : cursorNumber(cursor) + 1;
+      if (cursor !== null && !Number.isSafeInteger(fromId)) {
+        throw new Error("Cannot advance userTrades accounting cursor");
+      }
+      const trades = await syncUserTrades(client, store, cursor === null ? {
         symbol,
         startTime: incomeParams.startTime,
         endTime: incomeParams.endTime,
-      }, limit);
+      } : { symbol, fromId }, limit);
+      if (trades.latestTradeId !== null) await store.advanceCursor(scope, String(trades.latestTradeId));
     }
   }
 }

@@ -74,11 +74,12 @@ describe("live dashboard operations", () => {
     });
   });
 
-  it("bounds recent/reconciliation reads and queries active protection independently", async () => {
+  it("bounds recent/unresolved reconciliation reads and queries active protection independently", async () => {
     const protection = { ...order, type: "STOP_MARKET" as const, status: "NEW" as const, reduceOnly: true };
     const listRecentOrders = vi.fn(async () => []);
     const listActiveProtectionOrders = vi.fn(async () => [protection]);
-    const reconciliation = new InMemoryReconciliationStore();
+    const listUnresolvedIssues = vi.fn(async () => []);
+    const reconciliation = Object.assign(new InMemoryReconciliationStore(), { listUnresolvedIssues });
     const listIssues = vi.spyOn(reconciliation, "listIssues");
     const listUnsettledIntents = vi.spyOn(reconciliation, "listUnsettledIntents");
 
@@ -86,13 +87,14 @@ describe("live dashboard operations", () => {
 
     expect(listRecentOrders).toHaveBeenCalledWith(60);
     expect(listActiveProtectionOrders).toHaveBeenCalledTimes(1);
-    expect(listIssues).toHaveBeenCalledWith(100);
+    expect(listUnresolvedIssues).toHaveBeenCalledWith(100);
+    expect(listIssues).not.toHaveBeenCalled();
     expect(listUnsettledIntents).toHaveBeenCalledWith(100);
     expect(result.orders).toEqual([]);
     expect(result.protectionOrders[0]).toMatchObject({ type: "STOP_MARKET", status: "NEW", reduceOnly: true });
   });
 
-  it("authoritative summary sees a newer unresolved CRITICAL beyond the 100-row display page", async () => {
+  it("returns the newest unresolved CRITICAL first instead of filling the page with older history", async () => {
     const reconciliation = new InMemoryReconciliationStore();
     for (let index = 0; index < 101; index += 1) {
       await reconciliation.recordIssue({
@@ -110,7 +112,7 @@ describe("live dashboard operations", () => {
 
     const result = await readLiveOperations(orders, reconciliation);
     expect(result.reconciliationIssues).toHaveLength(100);
-    expect(result.reconciliationIssues.some((issue) => issue.severity === "CRITICAL")).toBe(false);
+    expect(result.reconciliationIssues[0]).toMatchObject({ severity: "CRITICAL", message: "new-critical" });
     expect(result.reconciliationSummary).toEqual({
       openIssues: 102,
       severeIssues: 1,

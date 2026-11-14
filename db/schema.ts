@@ -413,6 +413,12 @@ export const liveLedgerEntries = mysqlTable("live_ledger_entries", {
   occurredIdx: index("live_ledger_occurred_idx").on(table.occurredAt),
 }));
 
+export const liveAccountingCursors = mysqlTable("live_accounting_cursors", {
+  scope: varchar("scope", { length: 128 }).primaryKey(),
+  cursor: varchar("cursor", { length: 64 }).notNull(),
+  updatedAt: timestamp("updated_at", { fsp: 3 }).notNull().defaultNow().onUpdateNow(),
+});
+
 export const reconciliationIssues = mysqlTable("reconciliation_issues", {
   id: varchar("id", { length: 36 }).primaryKey(),
   category: varchar("category", { length: 32 }).notNull(),

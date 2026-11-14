@@ -202,6 +202,7 @@ export class ExecutionCoordinator {
   private openSwitchTail: Promise<void> = Promise.resolve();
   private lastMomentumFrame: MomentumFeatureFrame | null = null;
   private riskSettingsCache: { loadedAt: number; value: TradingSettings } | null = null;
+  private dashboardInFlight: Promise<ExecutionDashboard> | null = null;
   private readonly exhaustionEvents = new Set<string>();
   private readonly protectionCloseEvents = new Set<string>();
 
@@ -692,6 +693,15 @@ export class ExecutionCoordinator {
   }
 
   async dashboard(): Promise<ExecutionDashboard> {
+    if (this.dashboardInFlight) return this.dashboardInFlight;
+    const pending = this.loadDashboard().finally(() => {
+      if (this.dashboardInFlight === pending) this.dashboardInFlight = null;
+    });
+    this.dashboardInFlight = pending;
+    return pending;
+  }
+
+  private async loadDashboard(): Promise<ExecutionDashboard> {
     const settings = await this.settings();
     const controls = await (this.dependencies.getLiveControls ?? defaultLiveControls)();
     const unavailableSnapshot: ExecutionSnapshot = {
@@ -717,14 +727,19 @@ export class ExecutionCoordinator {
     } catch {
       if (settings.executionMode === "PAPER") throw new Error("PAPER adapter 不可用");
     }
-    const snapshot = selectedAdapter ? await selectedAdapter.snapshot() : unavailableSnapshot;
-    const operations = await (this.dependencies.getLiveOperations ?? defaultLiveOperations)();
-    const outstanding = this.dependencies.getOutstandingRisk
-      ? await this.dependencies.getOutstandingRisk()
-      : await defaultOutstandingRisk(Promise.resolve(snapshot.positions));
+    const snapshotPromise = selectedAdapter ? selectedAdapter.snapshot() : Promise.resolve(unavailableSnapshot);
+    const operationsPromise = (this.dependencies.getLiveOperations ?? defaultLiveOperations)();
+    const outstandingPromise = this.dependencies.getOutstandingRisk
+      ? this.dependencies.getOutstandingRisk()
+      : defaultOutstandingRisk(snapshotPromise.then((snapshot) => snapshot.positions));
     const adapterConfigured = settings.executionMode === "LIVE_MAINNET" && selectedAdapter !== null;
-    const credentialsConfigured = await this.credentialsConfigured();
-    const preflight = await this.statusPreflight(settings, controls, adapterConfigured, credentialsConfigured);
+    const credentialsConfiguredPromise = this.credentialsConfigured();
+    const preflightPromise = credentialsConfiguredPromise.then((credentialsConfigured) => (
+      this.statusPreflight(settings, controls, adapterConfigured, credentialsConfigured)
+    ));
+    const [snapshot, operations, outstanding, credentialsConfigured, preflight] = await Promise.all([
+      snapshotPromise, operationsPromise, outstandingPromise, credentialsConfiguredPromise, preflightPromise,
+    ]);
     return {
       ...snapshot,
       ...operations,

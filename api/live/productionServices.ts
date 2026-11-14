@@ -87,6 +87,7 @@ export interface ProductionServicesOptions {
   socketFactory?: (url: string) => UserDataSocket;
   now?: () => number;
   reconciliationIntervalMs?: number;
+  accountingIntervalMs?: number;
   pauseAutoTrade?: () => Promise<void>;
   accountMode?: OrderWireAccountMode;
   readCrossCollateral?: (observedAt: number) => Promise<{
@@ -621,7 +622,6 @@ export function createBinanceProductionLiveServices(options: ProductionServicesO
     orders,
     store: reconciliationStore,
     recovery: adapter.machine,
-    accounting,
     accountMode: options.accountMode,
     seedFor: currentSeed,
     ledger: accountingStore,
@@ -631,6 +631,8 @@ export function createBinanceProductionLiveServices(options: ProductionServicesO
   let running = false;
   let lastRunAt: number | null = null;
   let timer: ReturnType<typeof setInterval> | null = null;
+  let accountingTimer: ReturnType<typeof setInterval> | null = null;
+  let accountingInFlight: Promise<void> | null = null;
   let reconcileTail: Promise<void> = Promise.resolve();
   let markFirstReconcile: (() => void) | null = null;
   const firstReconcile = new Promise<void>((resolve) => { markFirstReconcile = resolve; });
@@ -649,6 +651,18 @@ export function createBinanceProductionLiveServices(options: ProductionServicesO
       release();
     }
   };
+  const synchronizeAccounting = (): Promise<void> => {
+    if (accountingInFlight) return accountingInFlight;
+    const pending = accounting.synchronize().catch((error) => {
+      log.error("accounting synchronization failed", {
+        error: sanitizedErrorMessage(error, "ACCOUNTING"),
+      });
+    }).finally(() => {
+      if (accountingInFlight === pending) accountingInFlight = null;
+    });
+    accountingInFlight = pending;
+    return pending;
+  };
   const stream = new UserDataStream({
     client,
     socketFactory: options.socketFactory ?? defaultSocket,
@@ -662,27 +676,51 @@ export function createBinanceProductionLiveServices(options: ProductionServicesO
     now,
   });
 
-  async function preflight() {
+  async function performPreflight() {
     const checkedAt = now();
     if (symbols.length === 0) {
       return { ready: false, reasons: ["BINANCE_MAINNET_ALLOWED_SYMBOLS 未配置"], checkedAt: null };
     }
     try {
       const settings = await getSettings();
-      const [account, accountSnapshot, issues, ownedOrders, managedPositions] = await Promise.all([
+      const [account, issueSummary, ownedOrders, managedPositions, positionSide, multiAssets, positions, remoteOrders] = await Promise.all([
         client.account(),
-        adapter.account(),
-        reconciliationStore.listIssues(),
+        reconciliationStore.getIssueSummary(),
         orders.listOrders(),
         orders.listOpenPositions(),
+        client.positionSide(),
+        client.multiAssetsMargin(),
+        client.positionRisk(),
+        client.openOrders(),
       ]);
+      let accountSnapshot = { dailyLocked: true, todayPnlPct: 0 };
+      let valuation: ReturnType<typeof readLiveAccountValuation> | null = null;
+      try {
+        valuation = readLiveAccountValuation(account, positions, options.accountMode?.multiAssets === true);
+      } catch {
+        valuation = null;
+      }
+      const equity = Number(valuation?.equity);
+      if (valuation && Number.isFinite(equity)) {
+        const daily = await dailyRisk.evaluate(
+          new Date(checkedAt).toISOString().slice(0, 10), equity, settings.dailyLossLimitPct,
+        );
+        accountSnapshot = {
+          dailyLocked: daily.dailyLocked,
+          todayPnlPct: daily.dayStartEquity > 0
+            ? (equity - daily.dayStartEquity) / daily.dayStartEquity * 100 : 0,
+        };
+      }
+      const shared = { positionSide, multiAssets, positions, orders: remoteOrders };
       const results = await Promise.all(symbols.map((symbol) => runLivePreflight({
         client,
         symbol,
         allowedSymbols: symbols,
         leverageMode: settings.leverageMode,
         fixedLeverage: settings.fixedLeverage,
-        reconciliationIssues: issues,
+        reconciliationIssues: [],
+        reconciliationSummary: issueSummary,
+        shared,
         ownedClientOrderIds: ownedOrders.map((order) => order.clientOrderId),
         managedPositions: managedPositions.map((position) => ({
           symbol: position.symbol, positionSide: position.positionSide,
@@ -736,15 +774,23 @@ export function createBinanceProductionLiveServices(options: ProductionServicesO
       if (!running || lastRunAt === null || lastRunAt > now() || now() - lastRunAt > 10_000) {
         reasons.push("REST 对账未运行或已陈旧");
       }
-      if (issues.some((issue) => issue.status !== "RESOLVED" && ["ERROR", "CRITICAL"].includes(issue.severity))) {
-        reasons.push("存在未解决的严重对账问题");
-      }
+      if (issueSummary.severeIssues > 0) reasons.push("存在未解决的严重对账问题");
       return { ready: reasons.length === 0, reasons: [...new Set(reasons)], checkedAt: new Date(checkedAt).toISOString() };
     } catch (error) {
       fresh.clear();
       const diagnostic = sanitizedErrorMessage(error, "PREFLIGHT");
       return { ready: false, reasons: [`主网签名预检失败 (${diagnostic})`], checkedAt: null };
     }
+  }
+
+  let preflightInFlight: ReturnType<ProductionLiveServices["preflight"]> | null = null;
+  function preflight(): ReturnType<ProductionLiveServices["preflight"]> {
+    if (preflightInFlight) return preflightInFlight;
+    const pending = performPreflight().finally(() => {
+      if (preflightInFlight === pending) preflightInFlight = null;
+    });
+    preflightInFlight = pending;
+    return pending;
   }
 
   return {
@@ -767,13 +813,18 @@ export function createBinanceProductionLiveServices(options: ProductionServicesO
       if (lastRunAt === null) lastRunAt = now();
       const interval = options.reconciliationIntervalMs ?? 5_000;
       timer = setInterval(() => { void reconcile(); }, interval);
+      void synchronizeAccounting();
+      accountingTimer = setInterval(() => { void synchronizeAccounting(); }, options.accountingIntervalMs ?? 60_000);
     },
     async stop() {
       running = false;
       if (timer) clearInterval(timer);
+      if (accountingTimer) clearInterval(accountingTimer);
       timer = null;
+      accountingTimer = null;
       await admission.pauseFromOperator();
       await stream.stop();
+      await accountingInFlight;
       fresh.clear();
     },
   };

@@ -204,6 +204,40 @@ describe("live accounting persistence", () => {
 });
 
 describe("startup accounting synchronizer", () => {
+  it("resumes from persisted cursors while keeping trade-linked income authoritative", async () => {
+    const store = new InMemoryAccountingStore();
+    let incremental = false;
+    const incomeParamsSeen: Array<{ startTime?: number }> = [];
+    const tradeParamsSeen: UserTradesParams[] = [];
+    const client = {
+      income: async (params: { startTime?: number } = {}) => {
+        incomeParamsSeen.push(params);
+        if (incremental) return [];
+        return [
+          income(99, 200),
+          { ...income(100, 300), incomeType: "COMMISSION", tradeId: "42" },
+        ];
+      },
+      userTrades: async (params: UserTradesParams) => {
+        tradeParamsSeen.push(params);
+        return incremental ? [] : [trade(42, { time: 250 })];
+      },
+    };
+    const synchronizer = new LiveAccountingSynchronizer({ client, store, incomeParams: {}, symbols: ["BTCUSDT"] });
+
+    await synchronizer.synchronize();
+    incremental = true;
+    await synchronizer.synchronize();
+
+    expect(incomeParamsSeen[1]).toMatchObject({ startTime: 300 });
+    expect(tradeParamsSeen[1]).toMatchObject({ symbol: "BTCUSDT", fromId: 43 });
+    expect((await store.listLedgerEntries()).map((entry) => entry.exchangeTransactionId)).toEqual([
+      "99",
+      "BTCUSDT:42:COMMISSION",
+      "BTCUSDT:42:REALIZED_PNL",
+    ]);
+  });
+
   it("synchronizes income and every configured symbol with the full history window", async () => {
     const calls: string[] = [];
     const client = {

@@ -96,6 +96,7 @@ export interface ReconciliationStore {
   recordIssue(issue: NewReconciliationIssue): Promise<ReconciliationIssue>;
   getIssueSummary(): Promise<ReconciliationIssueSummary>;
   listIssues(limit?: number): Promise<ReconciliationIssue[]>;
+  listUnresolvedIssues(limit: number): Promise<ReconciliationIssue[]>;
   listUnsettledIntents(limit?: number): Promise<UnsettledLiveIntent[]>;
   appendAccountSnapshot(snapshot: LiveAccountSnapshot): Promise<boolean>;
   latestAccountSnapshots(): Promise<LiveAccountSnapshot[]>;
@@ -151,6 +152,13 @@ export class InMemoryReconciliationStore implements ReconciliationStore {
   async listIssues(limit?: number): Promise<ReconciliationIssue[]> {
     const rows = limit === undefined ? this.issues : this.issues.slice(0, limit);
     return rows.map((issue) => ({ ...issue }));
+  }
+
+  async listUnresolvedIssues(limit: number): Promise<ReconciliationIssue[]> {
+    return this.issues.filter((issue) => issue.status !== "RESOLVED")
+      .sort((left, right) => right.lastDetectedAt - left.lastDetectedAt
+        || right.detectedAt - left.detectedAt || right.id.localeCompare(left.id))
+      .slice(0, limit).map((issue) => ({ ...issue }));
   }
 
   async getIssueSummary(): Promise<ReconciliationIssueSummary> {
@@ -267,6 +275,14 @@ export class DrizzleReconciliationStore implements ReconciliationStore {
     const query = this.db.select().from(reconciliationIssues)
       .orderBy(asc(reconciliationIssues.detectedAt), asc(reconciliationIssues.id));
     const rows = await (limit === undefined ? query : query.limit(limit));
+    return rows.map((row) => this.mapIssue(row));
+  }
+
+  async listUnresolvedIssues(limit: number): Promise<ReconciliationIssue[]> {
+    const rows = await this.db.select().from(reconciliationIssues)
+      .where(ne(reconciliationIssues.status, "RESOLVED"))
+      .orderBy(desc(reconciliationIssues.lastDetectedAt), desc(reconciliationIssues.detectedAt), desc(reconciliationIssues.id))
+      .limit(limit);
     return rows.map((row) => this.mapIssue(row));
   }
 
@@ -464,7 +480,7 @@ interface ReconciliationServiceOptions {
   orders: LiveOrderStore;
   store: ReconciliationStore;
   recovery: OrderRecovery;
-  accounting: { synchronize(): Promise<void> };
+  accounting?: { synchronize(): Promise<void> };
   accountMode?: OrderWireAccountMode;
   seedFor?: (order: LiveOrder) => Promise<LivePositionSeed>;
   ledger?: { listLedgerEntries(): Promise<LiveLedgerEntry[]> };
@@ -561,7 +577,7 @@ export class ReconciliationService {
         }
       }
 
-      await this.options.accounting.synchronize();
+      await this.options.accounting?.synchronize();
       const [account, remotePositions, remoteOrders, localOrders, localPositions, previousSnapshots, unsettledIntents, currentMode] = await Promise.all([
         this.options.client.account(),
         this.options.client.positionRisk(),

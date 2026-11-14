@@ -818,6 +818,34 @@ describe("ExecutionCoordinator", () => {
     expect(status.canSubmit).toBe(false);
   });
 
+  it("coalesces concurrent dashboards and starts preflight without waiting for the account snapshot", async () => {
+    let releaseSnapshot!: () => void;
+    const snapshotGate = new Promise<void>((resolve) => { releaseSnapshot = resolve; });
+    const live = adapter({
+      snapshot: vi.fn(async () => {
+        await snapshotGate;
+        return { account, positions: [position] };
+      }),
+    });
+    const h = setup({
+      live,
+      settings: { executionMode: "LIVE_MAINNET" },
+      env: { LIVE_TRADING_ENABLED: "true", BINANCE_MAINNET_API_KEY: "fake-key", BINANCE_MAINNET_API_SECRET: "fake-secret" },
+    });
+    const first = h.coordinator.dashboard();
+    const second = h.coordinator.dashboard();
+    try {
+      await vi.waitFor(() => expect(h.runLivePreflight).toHaveBeenCalledTimes(1));
+      expect(live.snapshot).toHaveBeenCalledTimes(1);
+    } finally {
+      releaseSnapshot();
+    }
+
+    await Promise.all([first, second]);
+    expect(live.snapshot).toHaveBeenCalledTimes(1);
+    expect(h.runLivePreflight).toHaveBeenCalledTimes(1);
+  });
+
   it("LIVE adapter 未配置时 dashboard 显示不可用而不回退 paper 账户", async () => {
     const paper = adapter();
     const coordinator = createExecutionCoordinator({

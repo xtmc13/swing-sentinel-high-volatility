@@ -165,6 +165,32 @@ describeDatabase("reconciliation issue MariaDB convergence", () => {
     });
   });
 
+  it("returns a bounded newest-unresolved page without resolved historical rows", async () => {
+    if (!db) throw new Error("database required");
+    const store = new DrizzleReconciliationStore(db);
+    for (let index = 0; index < 120; index += 1) {
+      await store.recordIssue(issue(1_800_000_000_000 + index, {
+        severity: "INFO",
+        localIdentity: `resolved-${index}`,
+        mismatchKind: `resolved-${index}`,
+      }));
+    }
+    await store.resolveTransportIssues(1_800_000_001_000, 1_800_000_001_000);
+    for (let index = 0; index < 105; index += 1) {
+      await store.recordIssue(issue(1_800_000_010_000 + index, {
+        localIdentity: `open-${index}`,
+        mismatchKind: `open-${index}`,
+      }));
+    }
+
+    const page = await store.listUnresolvedIssues(100);
+
+    expect(page).toHaveLength(100);
+    expect(page.every((row) => row.status !== "RESOLVED")).toBe(true);
+    expect(page[0]?.lastDetectedAt).toBe(1_800_000_010_104);
+    expect(page.at(-1)?.lastDetectedAt).toBe(1_800_000_010_005);
+  });
+
   it("resolves only authoritative absences and never clears a still-present fingerprint", async () => {
     if (!db) throw new Error("database required");
     const store = new DrizzleReconciliationStore(db);

@@ -795,6 +795,152 @@ describe("production service composition with fake exchange", () => {
     }
   });
 
+  it("shares one account/mode/position/order snapshot across a two-symbol preflight", async () => {
+    const now = () => 1_800_000_000_000;
+    const { client } = fakeClient(now);
+    const positions = [
+      { symbol: "BTCUSDT", positionAmt: "0", entryPrice: "0", markPrice: "100", liquidationPrice: "40", leverage: "2", marginType: "isolated", isolatedWallet: "0" },
+      { symbol: "ETHUSDT", positionAmt: "0", entryPrice: "0", markPrice: "2000", liquidationPrice: "800", leverage: "2", marginType: "isolated", isolatedWallet: "0" },
+    ];
+    const account = vi.spyOn(client, "account");
+    const positionSide = vi.spyOn(client, "positionSide");
+    const multiAssetsMargin = vi.spyOn(client, "multiAssetsMargin");
+    const positionRisk = vi.spyOn(client, "positionRisk").mockResolvedValue(positions);
+    const openOrders = vi.spyOn(client, "openOrders");
+    const leverageBracket = vi.spyOn(client, "leverageBracket").mockImplementation(async (symbol) => [{
+      symbol: symbol!, brackets: [{ bracket: 1, initialLeverage: 10, notionalCap: "50000", notionalFloor: "0", maintMarginRatio: "0.01", cum: "0" }],
+    }]);
+    const exchangeInfo = vi.spyOn(client, "exchangeInfo").mockImplementation(async (symbol) => ({ symbols: [{
+      symbol: symbol!, pair: symbol!, contractType: "PERPETUAL", status: "TRADING",
+      baseAsset: symbol!.replace("USDT", ""), quoteAsset: "USDT", marginAsset: "USDT",
+      filters: [
+        { filterType: "PRICE_FILTER", tickSize: "0.01" },
+        { filterType: "LOT_SIZE", stepSize: "0.001", minQty: "0.001" },
+        { filterType: "MIN_NOTIONAL", notional: "5" },
+      ],
+    }] }));
+    const services = createBinanceProductionLiveServices({
+      env: {
+        LIVE_TRADING_ENABLED: "true", BINANCE_MAINNET_API_KEY: "fake-key",
+        BINANCE_MAINNET_API_SECRET: "fake-secret", BINANCE_MAINNET_ALLOWED_SYMBOLS: "BTCUSDT,ETHUSDT",
+      },
+      db: {} as LiveDatabase, client, orderStore: new InMemoryLiveOrderStore(),
+      reconciliationStore: new InMemoryReconciliationStore(), accountingStore: new InMemoryAccountingStore(),
+      dailyRisk: { evaluate: async (_dayKey, equity) => ({ dayStartEquity: equity, dailyLocked: false }) },
+      getSettings: async () => ({ ...DEFAULT_SETTINGS, executionMode: "LIVE_MAINNET", leverageMode: "FIXED", fixedLeverage: 2 }),
+      now, accountMode: ACCOUNT_MODE,
+    });
+
+    await services.preflight();
+
+    for (const sharedRead of [account, positionSide, multiAssetsMargin, positionRisk, openOrders]) {
+      expect(sharedRead).toHaveBeenCalledTimes(1);
+    }
+    expect(positionRisk).toHaveBeenCalledWith();
+    expect(openOrders).toHaveBeenCalledWith();
+    expect(leverageBracket).toHaveBeenCalledTimes(2);
+    expect(exchangeInfo).toHaveBeenCalledTimes(2);
+  });
+
+  it("uses the unresolved issue summary instead of reading all reconciliation history", async () => {
+    const now = () => 1_800_000_000_000;
+    const { client } = fakeClient(now);
+    const reconciliationStore = new InMemoryReconciliationStore();
+    for (let index = 0; index < 120; index += 1) {
+      await reconciliationStore.recordIssue({
+        category: "REST_RECONCILIATION", severity: "CRITICAL", symbol: null,
+        expectedValue: null, actualValue: null, message: `historical-${index}`,
+        detectedAt: 1_800_000_000_000 + index, mismatchKind: `historical-${index}`,
+      });
+    }
+    await reconciliationStore.resolveTransportIssues(1_800_000_001_000, 1_800_000_001_000);
+    const listIssues = vi.spyOn(reconciliationStore, "listIssues");
+    const getIssueSummary = vi.spyOn(reconciliationStore, "getIssueSummary");
+    const services = createBinanceProductionLiveServices({
+      env: {
+        LIVE_TRADING_ENABLED: "true", BINANCE_MAINNET_API_KEY: "fake-key",
+        BINANCE_MAINNET_API_SECRET: "fake-secret", BINANCE_MAINNET_ALLOWED_SYMBOLS: "BTCUSDT",
+      },
+      db: {} as LiveDatabase, client, orderStore: new InMemoryLiveOrderStore(), reconciliationStore,
+      accountingStore: new InMemoryAccountingStore(),
+      dailyRisk: { evaluate: async (_dayKey, equity) => ({ dayStartEquity: equity, dailyLocked: false }) },
+      getSettings: async () => ({ ...DEFAULT_SETTINGS, executionMode: "LIVE_MAINNET", leverageMode: "FIXED", fixedLeverage: 2 }),
+      now, accountMode: ACCOUNT_MODE,
+    });
+
+    await services.preflight();
+
+    expect(getIssueSummary).toHaveBeenCalledTimes(1);
+    expect(listIssues).not.toHaveBeenCalled();
+  });
+
+  it("coalesces concurrent preflight callers into one exchange round", async () => {
+    const now = () => 1_800_000_000_000;
+    const { client } = fakeClient(now);
+    let releaseAccount!: () => void;
+    const accountGate = new Promise<void>((resolve) => { releaseAccount = resolve; });
+    const originalAccount = client.account.bind(client);
+    const account = vi.spyOn(client, "account").mockImplementation(async () => {
+      await accountGate;
+      return originalAccount();
+    });
+    const services = createBinanceProductionLiveServices({
+      env: {
+        LIVE_TRADING_ENABLED: "true", BINANCE_MAINNET_API_KEY: "fake-key",
+        BINANCE_MAINNET_API_SECRET: "fake-secret", BINANCE_MAINNET_ALLOWED_SYMBOLS: "BTCUSDT",
+      },
+      db: {} as LiveDatabase, client, orderStore: new InMemoryLiveOrderStore(),
+      reconciliationStore: new InMemoryReconciliationStore(), accountingStore: new InMemoryAccountingStore(),
+      dailyRisk: { evaluate: async (_dayKey, equity) => ({ dayStartEquity: equity, dailyLocked: false }) },
+      getSettings: async () => ({ ...DEFAULT_SETTINGS, executionMode: "LIVE_MAINNET", leverageMode: "FIXED", fixedLeverage: 2 }),
+      now, accountMode: ACCOUNT_MODE,
+    });
+    const pending = [services.preflight(), services.preflight(), services.preflight()];
+    try {
+      await vi.waitFor(() => expect(account).toHaveBeenCalled());
+      expect(account).toHaveBeenCalledTimes(1);
+    } finally {
+      releaseAccount();
+      await Promise.all(pending);
+    }
+  });
+
+  it("runs accounting on a slower cadence independent of five-second reconciliation", async () => {
+    vi.useFakeTimers();
+    let now = 1_800_000_000_000;
+    const socket = new FakeSocket();
+    const { client } = fakeClient(() => now);
+    const income = vi.spyOn(client, "income");
+    const services = createBinanceProductionLiveServices({
+      env: {
+        LIVE_TRADING_ENABLED: "true", BINANCE_MAINNET_API_KEY: "fake-key",
+        BINANCE_MAINNET_API_SECRET: "fake-secret", BINANCE_MAINNET_ALLOWED_SYMBOLS: "BTCUSDT",
+      },
+      db: {} as LiveDatabase, client, orderStore: new InMemoryLiveOrderStore(),
+      reconciliationStore: new InMemoryReconciliationStore(), accountingStore: new InMemoryAccountingStore(),
+      dailyRisk: { evaluate: async (_dayKey, equity) => ({ dayStartEquity: equity, dailyLocked: false }) },
+      getSettings: async () => ({ ...DEFAULT_SETTINGS, executionMode: "LIVE_MAINNET", leverageMode: "FIXED", fixedLeverage: 2 }),
+      socketFactory: () => socket, now: () => now,
+      reconciliationIntervalMs: 5_000, accountingIntervalMs: 60_000, accountMode: ACCOUNT_MODE,
+    });
+    try {
+      await services.start();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(income).toHaveBeenCalledTimes(1);
+
+      now += 5_000;
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(income).toHaveBeenCalledTimes(1);
+
+      now += 60_000;
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(income).toHaveBeenCalledTimes(2);
+    } finally {
+      await services.stop();
+      vi.useRealTimers();
+    }
+  });
+
   it("includes account mode in read-only preflight", async () => {
     const now = () => 1_800_000_000_000;
     const { client } = fakeClient(now);

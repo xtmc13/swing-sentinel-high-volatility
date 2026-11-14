@@ -32,13 +32,13 @@ function orderView(order: Awaited<ReturnType<LiveOrderStore["listOrders"]>>[numb
 
 export async function readLiveOperations(
   orderStore: Pick<LiveOrderStore, "listRecentOrders" | "listActiveProtectionOrders">,
-  reconciliationStore: Pick<ReconciliationStore, "getIssueSummary" | "listIssues" | "listUnsettledIntents">,
+  reconciliationStore: Pick<ReconciliationStore, "getIssueSummary" | "listUnresolvedIssues" | "listUnsettledIntents">,
 ): Promise<LiveOperations> {
   const [orders, protectionOrders, unsettledIntents, issues, reconciliationSummary] = await Promise.all([
     orderStore.listRecentOrders(60),
     orderStore.listActiveProtectionOrders(),
     reconciliationStore.listUnsettledIntents(100),
-    reconciliationStore.listIssues(100),
+    reconciliationStore.listUnresolvedIssues(100),
     reconciliationStore.getIssueSummary(),
   ]);
   return {

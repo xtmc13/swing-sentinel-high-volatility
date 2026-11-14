@@ -141,6 +141,13 @@
       "when": 1794615000000,
       "tag": "0019_reconciliation_issue_convergence",
       "breakpoints": true
+    },
+    {
+      "idx": 20,
+      "version": "5",
+      "when": 1794640000000,
+      "tag": "0020_live_accounting_cursors",
+      "breakpoints": true
     }
   ]
 }

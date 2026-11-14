@@ -23,6 +23,13 @@ export interface LiveReconciliationIssue {
   status: "OPEN" | "ACKNOWLEDGED" | "RESOLVED";
 }
 
+export interface LivePreflightSharedSnapshot {
+  positionSide: BinancePositionSideResponse;
+  multiAssets: BinanceMultiAssetsMarginResponse;
+  positions: BinancePositionRisk[];
+  orders: BinanceOpenOrder[];
+}
+
 export interface LivePreflightInput {
   client: LivePreflightClient;
   symbol: string;
@@ -30,6 +37,8 @@ export interface LivePreflightInput {
   leverageMode: LeverageMode;
   fixedLeverage: number;
   reconciliationIssues: LiveReconciliationIssue[];
+  reconciliationSummary?: { severeIssues: number };
+  shared?: LivePreflightSharedSnapshot;
   ownedClientOrderIds?: string[];
   managedPositions?: { symbol: string; positionSide?: "LONG" | "SHORT" | null }[];
 }
@@ -67,10 +76,10 @@ function filterValue(
 
 export async function runLivePreflight(input: LivePreflightInput): Promise<LivePreflightResult> {
   const [positionSide, multiAssets, positions, orders, leverageBrackets, exchangeInfo] = await Promise.all([
-    input.client.positionSide(),
-    input.client.multiAssetsMargin(),
-    input.client.positionRisk(),
-    input.client.openOrders(),
+    input.shared?.positionSide ?? input.client.positionSide(),
+    input.shared?.multiAssets ?? input.client.multiAssetsMargin(),
+    input.shared?.positions ?? input.client.positionRisk(),
+    input.shared?.orders ?? input.client.openOrders(),
     input.client.leverageBracket(input.symbol),
     input.client.exchangeInfo(input.symbol),
   ]);
@@ -143,8 +152,9 @@ export async function runLivePreflight(input: LivePreflightInput): Promise<LiveP
   if (externalOrders.length > 0) {
     reasons.push(`存在人工或外部订单：${externalOrders.map((order) => order.clientOrderId).join(",")}`);
   }
-  if (input.reconciliationIssues.some((issue) => issue.status !== "RESOLVED"
-    && (issue.severity === "CRITICAL" || issue.severity === "ERROR"))) {
+  if ((input.reconciliationSummary?.severeIssues ?? 0) > 0
+    || input.reconciliationIssues.some((issue) => issue.status !== "RESOLVED"
+      && (issue.severity === "CRITICAL" || issue.severity === "ERROR"))) {
     reasons.push("存在未解决的严重对账问题");
   }
 

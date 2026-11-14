@@ -66,6 +66,7 @@ beforeAll(async () => {
 
 beforeEach(async () => {
   if (!db) return;
+  await db.delete(schema.liveAccountSnapshots);
   await db.delete(schema.reconciliationIssues);
 });
 
@@ -208,5 +209,106 @@ describeDatabase("reconciliation issue MariaDB convergence", () => {
 
     expect((await store.listIssues()).find((row) => row.id === transport.id)?.status).toBe("RESOLVED");
     expect((await store.listIssues()).find((row) => row.id === mismatch.id)?.status).toBe("OPEN");
+  });
+});
+
+describeDatabase("account snapshot MariaDB reads", () => {
+  it("returns the latest ID per asset with exact values and stable ordering after restart", async () => {
+    if (!db) throw new Error("database required");
+    const duplicateObservedAt = 1_800_000_000_123;
+    await db.insert(schema.liveAccountSnapshots).values([
+      {
+        asset: "BTC", walletBalance: "1", availableBalance: "1", crossWalletBalance: "1",
+        observedAt: new Date(1_800_000_000_000),
+      },
+      {
+        asset: "ETH", walletBalance: "2", availableBalance: "2", crossWalletBalance: "2",
+        observedAt: new Date(1_800_000_001_000),
+      },
+      {
+        asset: "USDT", walletBalance: "3", availableBalance: "3", crossWalletBalance: "3",
+        observedAt: new Date(1_800_000_002_000),
+      },
+      {
+        asset: "ETH", walletBalance: "1", availableBalance: "1", crossWalletBalance: "1",
+        observedAt: new Date(1_800_000_000_000),
+      },
+      {
+        asset: "BTC",
+        walletBalance: "1000.000000000000000000000000000001",
+        availableBalance: "999.000000000000000000000000000001",
+        crossWalletBalance: "1000.000000000000000000000000000001",
+        observedAt: new Date(duplicateObservedAt),
+      },
+      {
+        asset: "BTC",
+        walletBalance: "1000.000000000000000000000000000002",
+        availableBalance: "999.999999999999999999999999999999",
+        crossWalletBalance: "1000.000000000000000000000000000002",
+        observedAt: new Date(duplicateObservedAt),
+      },
+    ]);
+    const expected = [
+      {
+        asset: "BTC",
+        walletBalance: "1000.000000000000000000000000000002",
+        availableBalance: "999.999999999999999999999999999999",
+        crossWalletBalance: "1000.000000000000000000000000000002",
+        observedAt: duplicateObservedAt,
+      },
+      {
+        asset: "ETH", walletBalance: "2.000000000000000000000000000000",
+        availableBalance: "2.000000000000000000000000000000",
+        crossWalletBalance: "2.000000000000000000000000000000", observedAt: 1_800_000_001_000,
+      },
+      {
+        asset: "USDT", walletBalance: "3.000000000000000000000000000000",
+        availableBalance: "3.000000000000000000000000000000",
+        crossWalletBalance: "3.000000000000000000000000000000", observedAt: 1_800_000_002_000,
+      },
+    ];
+
+    expect(await new DrizzleReconciliationStore(db).latestAccountSnapshots()).toEqual(expected);
+    expect(await new DrizzleReconciliationStore(independentDb()).latestAccountSnapshots()).toEqual(expected);
+    expect(await db.select({ id: schema.liveAccountSnapshots.id }).from(schema.liveAccountSnapshots)).toHaveLength(6);
+  });
+
+  it("bounds rows returned by MariaDB to asset count rather than snapshot history", async () => {
+    if (!db || !testDatabaseUrl) throw new Error("database required");
+    const assetCount = 12;
+    const historyPerAsset = 500;
+    const values = Array.from({ length: assetCount * historyPerAsset }, (_, index) => {
+      const assetIndex = Math.floor(index / historyPerAsset);
+      const historyIndex = index % historyPerAsset;
+      return {
+        asset: `ASSET${String(assetIndex).padStart(2, "0")}`,
+        walletBalance: `${assetIndex}.${historyIndex}`,
+        availableBalance: `${assetIndex}.${historyIndex}`,
+        crossWalletBalance: `${assetIndex}.${historyIndex}`,
+        observedAt: new Date(1_800_000_000_000 + historyIndex),
+      };
+    });
+    for (let offset = 0; offset < values.length; offset += 500) {
+      await db.insert(schema.liveAccountSnapshots).values(values.slice(offset, offset + 500));
+    }
+    const connection = await mysql.createConnection(testDatabaseUrl);
+    try {
+      const readRowsSent = async () => {
+        const [rows] = await connection.query("SHOW SESSION STATUS LIKE 'Rows_sent'");
+        return Number((rows as Array<{ Value: string }>)[0]?.Value);
+      };
+      const before = await readRowsSent();
+      const snapshots = await new DrizzleReconciliationStore(
+        drizzle(connection, { mode: "planetscale", schema }),
+      ).latestAccountSnapshots();
+      const returnedWork = (await readRowsSent()) - before;
+
+      expect(snapshots).toHaveLength(assetCount);
+      expect(returnedWork).toBeLessThanOrEqual(assetCount * 2);
+      expect(await db.select({ id: schema.liveAccountSnapshots.id }).from(schema.liveAccountSnapshots))
+        .toHaveLength(assetCount * historyPerAsset);
+    } finally {
+      await connection.end();
+    }
   });
 });

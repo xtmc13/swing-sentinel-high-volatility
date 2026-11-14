@@ -337,19 +337,18 @@ export class DrizzleReconciliationStore implements ReconciliationStore {
   }
 
   async latestAccountSnapshots(): Promise<LiveAccountSnapshot[]> {
-    const rows = await this.db.select().from(liveAccountSnapshots)
-      .orderBy(asc(liveAccountSnapshots.asset), asc(liveAccountSnapshots.observedAt), asc(liveAccountSnapshots.id));
-    const latest = new Map<string, LiveAccountSnapshot>();
-    for (const row of rows) {
-      latest.set(row.asset, {
-        asset: row.asset,
-        walletBalance: row.walletBalance,
-        availableBalance: row.availableBalance,
-        crossWalletBalance: row.crossWalletBalance,
-        observedAt: row.observedAt.getTime(),
-      });
-    }
-    return [...latest.values()];
+    const assets = await this.db.selectDistinct({ asset: liveAccountSnapshots.asset })
+      .from(liveAccountSnapshots).orderBy(asc(liveAccountSnapshots.asset));
+    const rows = await Promise.all(assets.map(({ asset }) => this.db.select().from(liveAccountSnapshots)
+      .where(eq(liveAccountSnapshots.asset, asset))
+      .orderBy(desc(liveAccountSnapshots.observedAt), desc(liveAccountSnapshots.id)).limit(1)));
+    return rows.flat().map((row) => ({
+      asset: row.asset,
+      walletBalance: row.walletBalance,
+      availableBalance: row.availableBalance,
+      crossWalletBalance: row.crossWalletBalance,
+      observedAt: row.observedAt.getTime(),
+    }));
   }
 
   async resolveBalanceIssues(asset: string, resolvedAt: number): Promise<void> {

@@ -144,7 +144,7 @@ describeDatabase("reconciliation issue MariaDB convergence", () => {
     });
   });
 
-  it("enforces fingerprint dedupe across concurrent independent connections", async () => {
+  it("enforces fingerprint dedupe across concurrent independent connections and reversed completion times", async () => {
     const stores = [new DrizzleReconciliationStore(independentDb()), new DrizzleReconciliationStore(independentDb())];
 
     await Promise.all(Array.from({ length: 10 }, (_, index) =>
@@ -153,6 +153,16 @@ describeDatabase("reconciliation issue MariaDB convergence", () => {
     const store = new DrizzleReconciliationStore(independentDb());
     expect(await store.listIssues()).toHaveLength(1);
     expect((await store.listIssues())[0]?.occurrenceCount).toBe(10);
+
+    const newest = 1_800_000_020_000;
+    await store.recordIssue(issue(newest));
+    await store.recordIssue(issue(newest - 10_000));
+
+    expect(await store.listIssues()).toHaveLength(1);
+    expect((await store.listIssues())[0]).toMatchObject({
+      occurrenceCount: 12,
+      lastDetectedAt: newest,
+    });
   });
 
   it("resolves only authoritative absences and never clears a still-present fingerprint", async () => {

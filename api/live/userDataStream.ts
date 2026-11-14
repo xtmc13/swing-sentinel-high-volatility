@@ -283,7 +283,7 @@ export class UserDataStream {
     if (!local) {
       await this.options.pauseNewEntries();
       await this.recordIssue("UNKNOWN_MANUAL_ORDER", typeof update.s === "string" ? update.s : null,
-        `${clientOrderId} 是未知人工或外部订单事件，未接管`);
+        `${clientOrderId} 是未知人工或外部订单事件，未接管`, "unknown-remote-order", clientOrderId);
       return;
     }
     const lastQuantity = decimal(requiredString(update.l ?? "0", "last filled quantity"));
@@ -379,6 +379,7 @@ export class UserDataStream {
     symbol: string | null,
     message: string,
     mismatchKind?: string,
+    localIdentity?: string | null,
   ): Promise<unknown> {
     return this.options.store.recordIssue({
       category,
@@ -388,7 +389,7 @@ export class UserDataStream {
       actualValue: null,
       message,
       detectedAt: this.now(),
-      localIdentity: category === "REST_RECONCILIATION" ? "private-user-stream" : null,
+      localIdentity: localIdentity ?? (category === "REST_RECONCILIATION" ? "private-user-stream" : null),
       mismatchKind: mismatchKind ?? category,
     });
   }

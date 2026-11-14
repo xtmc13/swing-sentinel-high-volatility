@@ -131,7 +131,7 @@ export class InMemoryReconciliationStore implements ReconciliationStore {
         detectedAt: existing.detectedAt,
         resolvedAt: null,
         occurrenceCount: existing.occurrenceCount + 1,
-        lastDetectedAt: issue.detectedAt,
+        lastDetectedAt: Math.max(existing.lastDetectedAt, issue.detectedAt),
       });
       return { ...existing };
     }
@@ -254,7 +254,7 @@ export class DrizzleReconciliationStore implements ReconciliationStore {
         message: issue.message,
         resolvedAt: null,
         occurrenceCount: sql`${reconciliationIssues.occurrenceCount} + 1`,
-        lastDetectedAt: new Date(issue.detectedAt),
+        lastDetectedAt: sql`GREATEST(COALESCE(${reconciliationIssues.lastDetectedAt}, ${reconciliationIssues.detectedAt}), CAST(${new Date(issue.detectedAt).toISOString().replace("T", " ").replace("Z", "")} AS DATETIME(3)))`,
       },
     });
     const rows = await this.db.select().from(reconciliationIssues)
@@ -713,9 +713,6 @@ export class ReconciliationService {
           const walletExplained = sameDecimal(expectedWallet, asset.walletBalance);
           const ledgerDelta = subtractDecimals(expectedWallet, previous.walletBalance);
           const expectedCrossWallet = addDecimals(previous.crossWalletBalance, ledgerDelta);
-          if (walletExplained && sameDecimal(expectedCrossWallet, crossWalletBalance)) {
-            await this.options.store.resolveBalanceIssues(asset.asset, observedAt);
-          }
           const difference = !walletExplained
             ? ([expectedWallet, asset.walletBalance, "wallet"] as const)
             : !sameDecimal(expectedCrossWallet, crossWalletBalance)

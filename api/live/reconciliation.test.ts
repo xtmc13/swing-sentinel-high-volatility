@@ -322,6 +322,29 @@ describe("startup reconciliation", () => {
     });
   });
 
+  it("keeps last detection monotonic when an older detection completes later", async () => {
+    const store = new InMemoryReconciliationStore();
+    const issue = {
+      category: "REST_RECONCILIATION" as const,
+      severity: "CRITICAL" as const,
+      symbol: null,
+      expectedValue: null,
+      actualValue: null,
+      message: "transport failure",
+      localIdentity: "reconciliation",
+      mismatchKind: "transport",
+    };
+
+    await store.recordIssue({ ...issue, detectedAt: 3_000 });
+    await store.recordIssue({ ...issue, detectedAt: 1_000 });
+
+    expect(await store.listIssues()).toHaveLength(1);
+    expect((await store.listIssues())[0]).toMatchObject({
+      occurrenceCount: 2,
+      lastDetectedAt: 3_000,
+    });
+  });
+
   it("resolves a repeated transport issue after a later clean round", async () => {
     let failing = true;
     let now = 1_000;
@@ -860,6 +883,41 @@ describe("exchange and database comparison", () => {
     expect(result.ok).toBe(true);
     expect((await store.listIssues()).find((issue) => issue.id === existing.id)?.status).toBe("RESOLVED");
     expect((await store.listIssues()).some((issue) => issue.category === "BALANCE_MISMATCH" && issue.status === "OPEN")).toBe(false);
+  });
+
+  it("does not resolve an early matching asset when a later snapshot append fails", async () => {
+    const h = await harness({
+      account: {
+        ...account(),
+        assets: [
+          { asset: "USDT", walletBalance: "1000", availableBalance: "900", crossWalletBalance: "1000" },
+          { asset: "BTC", walletBalance: "5", availableBalance: "5", crossWalletBalance: "5" },
+        ],
+      },
+    });
+    await h.store.appendAccountSnapshot({
+      asset: "USDT", walletBalance: "1000", availableBalance: "900", crossWalletBalance: "1000", observedAt: 1_000,
+    });
+    await h.store.appendAccountSnapshot({
+      asset: "BTC", walletBalance: "5", availableBalance: "5", crossWalletBalance: "5", observedAt: 1_000,
+    });
+    const existing = await h.store.recordIssue({
+      category: "BALANCE_MISMATCH", severity: "ERROR", symbol: null,
+      expectedValue: "999", actualValue: "1000", message: "USDT wallet balance mismatch", detectedAt: 1_100,
+    });
+    const append = h.store.appendAccountSnapshot.bind(h.store);
+    h.store.appendAccountSnapshot = async (snapshot) => {
+      if (snapshot.asset === "BTC") throw new Error("later snapshot write failed");
+      return append(snapshot);
+    };
+
+    const result = await h.service.reconcile();
+
+    expect(result.ok).toBe(false);
+    expect((await h.store.listIssues()).find((issue) => issue.id === existing.id)).toMatchObject({
+      status: "OPEN",
+      resolvedAt: null,
+    });
   });
 });
 

@@ -669,6 +669,27 @@ describe("private order and account events", () => {
     expect(h.calls.filter((call) => call === "pause").length).toBeGreaterThan(0);
   });
 
+  it("keeps distinct same-symbol external order events in separate issues", async () => {
+    const h = harness({ withOrder: false });
+    running.push(h.stream);
+    await h.stream.start();
+    const first = fillEvent(200, 2);
+    first.o.c = "external-first";
+    const second = fillEvent(201, 3);
+    second.o.c = "external-second";
+
+    h.sockets[0]?.emit(first);
+    h.sockets[0]?.emit(second);
+
+    await vi.waitFor(async () => expect((await h.store.listIssues()).length).toBe(2));
+    const issues = await h.store.listIssues();
+    expect(issues).toEqual(expect.arrayContaining([
+      expect.objectContaining({ category: "UNKNOWN_MANUAL_ORDER", message: expect.stringContaining("external-first") }),
+      expect.objectContaining({ category: "UNKNOWN_MANUAL_ORDER", message: expect.stringContaining("external-second") }),
+    ]));
+    expect(issues.map((issue) => issue.occurrenceCount)).toEqual([1, 1]);
+  });
+
   it("stores only newer account events using exact signed REST balances", async () => {
     const h = harness();
     running.push(h.stream);
